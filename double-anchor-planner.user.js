@@ -2,7 +2,7 @@
 // @name         嵌套三角
 // @id           double-anchor-planner@local
 // @namespace    local.ingress.double-anchor-planner
-// @version      0.4.3
+// @version      0.4.4
 // @description  Manage anchor groups and plan nested fields in IITC with Draw Tools.
 // @category     Layer
 // @depends      draw-tools@breunigs
@@ -299,7 +299,7 @@
     const current = () => state.pairs.find(pair => pair.id === state.active);
     let panel, panelBody, resizeHandle, overlay, drawing, draft;
     let message = '';
-    let showDraft = true;
+    let showDraftFields = true;
     const collapsed = new Set(state.active ? ['anchors', ...(current().regions.length ? ['regions'] : [])] : []);
     let commPanels;
     let panelPosition = Number.isFinite(savedPosition?.x) && Number.isFinite(savedPosition?.y) ?
@@ -346,7 +346,7 @@
 
     function change(note = '') {
       message = note;
-      showDraft = true;
+      showDraftFields = true;
       save();
       render();
     }
@@ -555,16 +555,18 @@
         }).on('click', toggle);
         if (!drawing) marker.getElement()?.setAttribute('aria-pressed', String(enabled));
       });
-      if (drawing || !showDraft) return;
+      if (drawing) return;
       label('A', pair.a, { interactive: false });
       label('B', pair.b, { interactive: false });
-      const color = drawingColor(layer(), pair);
-      const fillOpacity = (100 - transparency(pair.transparency)) / 100;
-      for (const field of plan.fields) {
-        if (field.side) continue;
-        (L.geodesicPolygon || L.polygon)(field.points.map(latLng), {
-          color, weight: 1.5, fillOpacity, interactive: false
-        }).addTo(overlay);
+      if (showDraftFields) {
+        const color = drawingColor(layer(), pair);
+        const fillOpacity = (100 - transparency(pair.transparency)) / 100;
+        for (const field of plan.fields) {
+          if (field.side) continue;
+          (L.geodesicPolygon || L.polygon)(field.points.map(latLng), {
+            color, weight: 1.5, fillOpacity, interactive: false
+          }).addTo(overlay);
+        }
       }
       plan.chain.forEach((node, index) => {
         const marker = label(String(index + 1), node.point, {
@@ -643,7 +645,7 @@
         return;
       }
       drawTools.drawnItems.addTo(map());
-      showDraft = false;
+      showDraftFields = false;
       remember(pair, plan, '已上图');
       message = '已写入 Draw Tools · ' + plan.chain.length + ' 个共底三角形。';
       save();

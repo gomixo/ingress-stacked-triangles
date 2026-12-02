@@ -2,7 +2,7 @@
 // @name         嵌套三角
 // @id           double-anchor-planner@local
 // @namespace    local.ingress.double-anchor-planner
-// @version      0.4.4
+// @version      0.4.6
 // @description  Manage anchor groups and plan nested fields in IITC with Draw Tools.
 // @category     Layer
 // @depends      draw-tools@breunigs
@@ -46,6 +46,34 @@
     const vectorDistance = (a, b) => 6371000 * Math.atan2(Math.hypot(...cross(a, b)), dot(a, b));
 
     const validBaseline = (a, b) => !samePosition(a, b) && Math.hypot(...cross(position(a), position(b))) > epsilon;
+
+    function linkArc(from, to) {
+      const start = position(from);
+      const end = position(to);
+      const normal = unit(cross(start, end));
+      return normal && { start, end, normal };
+    }
+
+    function arcsCross(a, b) {
+      // The two minor arcs must straddle the planes at the same intersection, not at opposite poles.
+      const aStart = dot(b.normal, a.start);
+      const aEnd = dot(b.normal, a.end);
+      const bStart = dot(a.normal, b.start);
+      const bEnd = dot(a.normal, b.end);
+      return (aStart > epsilon && aEnd < -epsilon && bStart < -epsilon && bEnd > epsilon) ||
+        (aStart < -epsilon && aEnd > epsilon && bStart > epsilon && bEnd < -epsilon);
+    }
+
+    function conflictingLinks(plannedArcs, links) {
+      const conflicts = [];
+      for (const link of Object.values(links || {})) {
+        const points = link.getLatLngs?.();
+        if (!points?.[0] || !points[1]) continue;
+        const arc = linkArc(points[0], points[1]);
+        if (arc && plannedArcs.some(planned => arcsCross(planned, arc))) conflicts.push(points);
+      }
+      return conflicts;
+    }
 
     function territory(a, b, point) {
       const A = position(a);
@@ -217,27 +245,6 @@
       }
     }
 
-    function drawBaseline(drawTools, pair) {
-      const owns = item => item._drawToolsId === baselineId;
-      const layers = drawTools.drawnItems.getLayers();
-      const items = [];
-      if (pair) {
-        const hasBothAnchors = item => {
-          const points = item.getLatLngs().flat(Infinity);
-          return [pair.a, pair.b].every(anchor => points.some(point => samePosition(anchor, point)));
-        };
-        const alreadyDrawn = layers.some(item => item._drawToolsId?.startsWith(drawPrefix(pair)) &&
-          item.getLatLngs && hasBothAnchors(item));
-        if (!alreadyDrawn) {
-          const currentLines = layers.filter(owns);
-          const color = drawingColor(drawTools, pair);
-          if (currentLines.length === 1 && currentLines[0].options?.color === color && hasBothAnchors(currentLines[0])) return;
-          items.push({ type: 'polyline', id: baselineId, color, latLngs: coordinates([pair.a, pair.b]) });
-        }
-      }
-      replaceDrawItems(drawTools, owns, items);
-    }
-
     function drawPlan(drawTools, pair, fields) {
       const prefix = drawPrefix(pair);
       const suffix = '~t' + transparency(pair.transparency);
@@ -277,7 +284,7 @@
     }
 
     if (testing) return {
-      distance, drawBaseline, drawPlan, makePlan, migrateState, pointInRegion, styleDrawnFields, tryPortal
+      conflictingLinks, distance, drawPlan, linkArc, makePlan, migrateState, pointInRegion, styleDrawnFields, tryPortal
     };
 
     const storageKey = 'iitc-double-anchor-planner-v1';
@@ -298,8 +305,14 @@
     const mapStatus = () => mapRequest()?.getStatus?.()?.short;
     const current = () => state.pairs.find(pair => pair.id === state.active);
     let panel, panelBody, resizeHandle, overlay, drawing, draft;
+    let conflictLayer, conflictFrame;
+    let plannedArcs = [];
+    let nameLayer, nameLeaders;
+    let planNames = [];
+    let focusedName;
+    let nameFrame = 0;
+    let mapMoving = false;
     let message = '';
-    let showDraftFields = true;
     const collapsed = new Set(state.active ? ['anchors', ...(current().regions.length ? ['regions'] : [])] : []);
     let commPanels;
     let panelPosition = Number.isFinite(savedPosition?.x) && Number.isFinite(savedPosition?.y) ?
@@ -307,7 +320,6 @@
     let preferredHeight = Number.isFinite(savedPosition?.height) && savedPosition.height > 0 ?
       savedPosition.height : undefined;
     let panelDrag;
-    let baselinePending = false;
     let mapLoaded = false;
     let refreshTimer;
     let initialized = false;
@@ -346,7 +358,6 @@
 
     function change(note = '') {
       message = note;
-      showDraftFields = true;
       save();
       render();
     }
@@ -358,25 +369,18 @@
     function selectPair(pair, note = '') {
       state.active = pair?.id || null;
       draft = null;
+      focusedName = null;
       if (pair) collapsed.add('anchors');
       else collapsed.delete('anchors');
       if (pair?.regions.length) collapsed.add('regions');
       else collapsed.delete('regions');
-      const drawNotice = sendBaseline(pair);
-      change([note, drawNotice].filter(Boolean).join(' '));
+      change(note);
     }
 
     function remember(pair, plan, reason) {
       if (!pair?.regions.length) return;
       const snapshot = JSON.stringify(planningDraft(pair));
-      const entry = pair.history.find(item => JSON.stringify(item.draft) === snapshot);
-      if (entry) {
-        if (reason === '已上图') {
-          entry.reason = reason;
-          entry.layers = plan.chain.length;
-        }
-        return;
-      }
+      if (pair.history.some(item => JSON.stringify(item.draft) === snapshot)) return;
       pair.history.unshift({ time: Date.now(), draft: JSON.parse(snapshot), layers: plan.chain.length, reason });
     }
 
@@ -524,8 +528,118 @@
       change();
     }
 
+    function setConflictPlan(plan) {
+      const edges = plan?.edges.length ? plan.edges : plan?.base.valid ? [plan.base] : [];
+      plannedArcs = edges.map(({ from, to }) => linkArc(from, to)).filter(Boolean);
+      scheduleConflictPreview();
+    }
+
+    function scheduleConflictPreview() {
+      if (panel.hidden || conflictFrame || !map().hasLayer(conflictLayer)) return;
+      conflictFrame = requestAnimationFrame(() => {
+        conflictFrame = 0;
+        conflictLayer.clearLayers();
+        if (panel.hidden || !plannedArcs.length || !map().hasLayer(conflictLayer)) return;
+        for (const line of conflictingLinks(plannedArcs, window.links)) {
+          (L.geodesicPolyline || L.polyline)(line, {
+            pane: 'dap-conflicts', className: 'dap-conflict-link', color: '#d22', opacity: 0.7,
+            weight: 5, dashArray: '8,8', interactive: false
+          }).addTo(conflictLayer);
+        }
+      });
+    }
+
+    function setPlanNames(pair, plan) {
+      const points = pair && plan ? [pair.a, pair.b, ...plan.chain.map(node => node.point)] : [];
+      planNames = points.map((point, index) => ({
+        point, anchor: index < 2, label: element('span', point.title, 'dap-vertex-name')
+      }));
+      nameLeaders.replaceChildren();
+      nameLayer.replaceChildren(nameLeaders, ...planNames.map(item => item.label));
+      scheduleNameLayout();
+    }
+
+    function scheduleNameLayout() {
+      if (!nameFrame && planNames.length && !mapMoving && !dragging) {
+        nameFrame = requestAnimationFrame(layoutPlanNames);
+      }
+    }
+
+    const nameDirections = [[1, 0], [0, -1], [-1, 0], [0, 1], [1, -1], [-1, -1], [1, 1], [-1, 1]];
+    const nameOffsets = [18, 32, 49, 68];
+    const priorityNameOffsets = [...nameOffsets, 96, 128, 162];
+
+    function layoutPlanNames() {
+      nameFrame = 0;
+      if (panel.hidden || drawing || mapMoving || dragging) return;
+      const container = map().getContainer();
+      const bounds = container.getBoundingClientRect();
+      const popup = container.querySelector('.dap-portal-menu')?.closest('.leaflet-popup');
+      const obstructions = [panel, popup, ...commPanels].filter(Boolean)
+        .map(node => node.getBoundingClientRect()).filter(rect => rect.width && rect.height)
+        .map(rect => ({
+          left: rect.left - bounds.left, top: rect.top - bounds.top,
+          right: rect.right - bounds.left, bottom: rect.bottom - bounds.top
+        }));
+      const visible = [];
+      for (const item of planNames) {
+        item.label.style.visibility = 'hidden';
+        const pixel = map().latLngToContainerPoint([item.point.lat, item.point.lng]);
+        const { x, y } = pixel;
+        if (x < 0 || x > container.clientWidth || y < 0 || y > container.clientHeight ||
+          obstructions.some(rect => x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom)) continue;
+        const focused = item.point.id === focusedName;
+        item.label.classList.toggle('dap-vertex-name-focused', focused);
+        visible.push({
+          ...item, x, y, width: item.label.offsetWidth, height: item.label.offsetHeight,
+          priority: focused ? 2 : Number(item.anchor)
+        });
+      }
+      nameLeaders.replaceChildren();
+      // Give every badge room before allocating labels. This keeps unnamed vertices visible when zoomed out.
+      const occupied = [...obstructions, ...visible.map(({ x, y }) => ({
+        left: x - 14, top: y - 14, right: x + 14, bottom: y + 14
+      }))];
+      const overlaps = (a, b) => a.left < b.right + 3 && a.right + 3 > b.left &&
+        a.top < b.bottom + 3 && a.bottom + 3 > b.top;
+      visible.sort((a, b) => b.priority - a.priority);
+      for (const item of visible) {
+        const { x, y, width, height } = item;
+        const offsets = item.priority ? priorityNameOffsets : nameOffsets;
+        place: for (const offset of offsets) {
+          for (const [dx, dy] of nameDirections) {
+            const left = Math.round(x + dx * offset - width * (1 - dx) / 2);
+            const top = Math.round(y + dy * offset - height * (1 - dy) / 2);
+            const rect = { left, top, right: left + width, bottom: top + height };
+            if (left < 4 || top < 4 || rect.right > container.clientWidth - 4 ||
+              rect.bottom > container.clientHeight - 4 || occupied.some(box => overlaps(rect, box))) continue;
+            occupied.push(rect);
+            item.label.style.transform = 'translate(' + left + 'px,' + top + 'px)';
+            item.label.style.visibility = 'visible';
+            if (offset !== nameOffsets[0] || dx !== 1 || dy !== 0) drawNameLeader(x, y, rect);
+            break place;
+          }
+        }
+      }
+      nameLayer.style.opacity = '1';
+    }
+
+    function drawNameLeader(x, y, rect) {
+      const endX = Math.max(rect.left, Math.min(x, rect.right));
+      const endY = Math.max(rect.top, Math.min(y, rect.bottom));
+      const length = Math.hypot(endX - x, endY - y);
+      if (length <= 14) return;
+      const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+      line.setAttribute('x1', x + (endX - x) * 14 / length);
+      line.setAttribute('y1', y + (endY - y) * 14 / length);
+      line.setAttribute('x2', endX);
+      line.setAttribute('y2', endY);
+      nameLeaders.append(line);
+    }
+
     function setPreview(pair, plan) {
       overlay.clearLayers();
+      setPlanNames(pair, plan);
       if (panel.hidden || !pair) return;
       const latLng = point => [point.lat, point.lng];
       const label = (text, point, options = {}) => L.marker(latLng(point), {
@@ -558,15 +672,18 @@
       if (drawing) return;
       label('A', pair.a, { interactive: false });
       label('B', pair.b, { interactive: false });
-      if (showDraftFields) {
-        const color = drawingColor(layer(), pair);
-        const fillOpacity = (100 - transparency(pair.transparency)) / 100;
-        for (const field of plan.fields) {
-          if (field.side) continue;
-          (L.geodesicPolygon || L.polygon)(field.points.map(latLng), {
-            color, weight: 1.5, fillOpacity, interactive: false
-          }).addTo(overlay);
-        }
+      const color = drawingColor(layer(), pair);
+      const fillOpacity = (100 - transparency(pair.transparency)) / 100;
+      if (plan.base.valid && !plan.chain.length) {
+        (L.geodesicPolyline || L.polyline)(coordinates([pair.a, pair.b]), {
+          color, weight: 2, interactive: false
+        }).addTo(overlay);
+      }
+      for (const field of plan.fields) {
+        if (field.side) continue;
+        (L.geodesicPolygon || L.polygon)(field.points.map(latLng), {
+          color, weight: 1.5, fillOpacity, interactive: false
+        }).addTo(overlay);
       }
       plan.chain.forEach((node, index) => {
         const marker = label(String(index + 1), node.point, {
@@ -577,12 +694,14 @@
           button('跳过此点', () => exclude(pair, node.point)));
         marker.bindPopup(menu, { autoPan: false });
         marker.on('click', () => {
+          focusedName = node.point.id;
+          scheduleNameLayout();
           const renderDetails = window.IITC.portal?.display?.renderDetails || window.renderPortalDetails;
           renderDetails?.(node.point.id);
         });
-        marker.on('popupopen', () => { pointMenuOpen = true; clearTimeout(refreshTimer); });
-        marker.on('popupclose', () => { pointMenuOpen = false; });
-        marker.on('dragstart', () => { dragging = true; });
+        marker.on('popupopen', () => { pointMenuOpen = true; clearTimeout(refreshTimer); scheduleNameLayout(); });
+        marker.on('popupclose', () => { pointMenuOpen = false; scheduleNameLayout(); });
+        marker.on('dragstart', () => { dragging = true; nameLayer.style.opacity = '0'; });
         marker.on('dragend', () => {
           dragging = false;
           const target = map().latLngToContainerPoint(marker.getLatLng());
@@ -597,59 +716,47 @@
             return;
           }
           const point = nearest.candidate.point;
-          if (point.id === node.point.id) { marker.setLatLng(latLng(node.point)); return; }
+          if (point.id === node.point.id) {
+            marker.setLatLng(latLng(node.point));
+            scheduleNameLayout();
+            return;
+          }
+          if (focusedName === node.point.id) focusedName = point.id;
           change('已换为 ' + point.title + '。');
         });
       });
-    }
-
-    function sendBaseline(pair) {
-      const drawTools = layer();
-      baselinePending = false;
-      if (!drawTools?.import || !drawTools.drawnItems || typeof drawTools.save !== 'function') {
-        return pair ? '启用 Draw Tools 后可自动显示底边。' : '';
-      }
-      if (drawTools.editing) {
-        baselinePending = true;
-        return pair ? 'Draw Tools 编辑结束后将显示底边。' : '';
-      }
-      try {
-        drawBaseline(drawTools, pair);
-        if (pair) drawTools.drawnItems.addTo(map());
-        return '';
-      } catch (error) {
-        console.error(displayName + ' · 自动显示底边', error);
-        return pair ? '底边写入 Draw Tools 失败，重新打开面板可重试。' : '';
-      }
     }
 
     function confirm(pair, plan) {
       const drawTools = layer();
       if (!plan.chain.length || drawing) return;
       if (!drawTools?.import || !drawTools.drawnItems || typeof drawTools.save !== 'function') {
-        message = '请在 IITC 中启用 Draw Tools。';
-        render();
+        showExportError('请在 IITC 中启用 Draw Tools。');
         return;
       }
       if (drawTools.editing) {
-        message = '请先完成 Draw Tools 里的编辑，再确认上图。';
-        render();
+        showExportError('请先完成 Draw Tools 里的编辑，再确认上图。');
         return;
       }
       try {
         drawPlan(drawTools, pair, plan.fields);
       } catch (error) {
         console.error(displayName + ' · Draw Tools', error);
-        message = 'Draw Tools 写入失败，可保留草案后重试。';
-        render();
+        showExportError('Draw Tools 写入失败，可重试。');
         return;
       }
       drawTools.drawnItems.addTo(map());
-      showDraftFields = false;
-      remember(pair, plan, '已上图');
-      message = '已写入 Draw Tools · ' + plan.chain.length + ' 个共底三角形。';
-      save();
-      render();
+      panelBody.querySelector('.dap-export-error')?.remove();
+    }
+
+    function showExportError(note) {
+      let status = panelBody.querySelector('.dap-export-error');
+      if (!status) {
+        status = element('p', null, 'dap-status dap-export-error');
+        status.setAttribute('role', 'status');
+        panelBody.querySelector('.dap-toolbar').after(status);
+      }
+      status.textContent = note;
     }
 
     function element(tag, content, className) {
@@ -741,6 +848,8 @@
     const pairName = pair => pair.a.title + ' / ' + pair.b.title;
 
     function jump(point) {
+      focusedName = point.id;
+      scheduleNameLayout();
       map().panTo([point.lat, point.lng]);
     }
 
@@ -820,6 +929,8 @@
       const close = button('×', () => {
         panel.hidden = true;
         overlay.clearLayers();
+        conflictLayer.clearLayers();
+        setPlanNames(null, null);
       }, false, 'dap-close');
       close.setAttribute('aria-label', '关闭');
       header.append(row(grip, close));
@@ -832,6 +943,7 @@
       }
 
       setPreview(pair, plan);
+      setConflictPlan(plan);
 
       const groups = element('section');
       const newGroup = button('新建组', () => {
@@ -1030,6 +1142,7 @@
       const availableHeight = Math.max(0, Math.min(height, bottom - panelPosition.y - 8));
       panel.style.maxHeight = availableHeight + 'px';
       panel.style.height = customHeight ? availableHeight + 'px' : '';
+      scheduleNameLayout();
     }
 
     function rememberPanelPosition() {
@@ -1142,6 +1255,13 @@
       .dap-area-unchecked { background:#38444c; border-color:#a0a6aa; color:#eee; }
       .dap-map-marker { box-sizing:border-box; border-radius:50%; border:2px solid #fff4dc; background:#a24c18;
         color:#fff; text-align:center; font:700 12px/23px system-ui,sans-serif; }
+      .dap-vertex-names { position:absolute; inset:0; z-index:625; overflow:hidden; pointer-events:none; }
+      .dap-vertex-names svg { position:absolute; inset:0; width:100%; height:100%; }
+      .dap-vertex-names line { stroke:#f2d69c; stroke-width:1; }
+      .dap-vertex-name { position:absolute; left:0; top:0; width:max-content; max-width:min(190px,42%);
+        box-sizing:border-box; padding:2px 5px; border:1px solid #bc945c; border-radius:4px;
+        background:#172b35; color:#fff4d3; font:650 12px/1.25 system-ui,sans-serif; overflow-wrap:anywhere; visibility:hidden; }
+      .dap-vertex-name-focused { background:#66401d; border-color:#ffe2a1; }
       .dap-portal-menu { display:grid; gap:7px; min-width:110px; }
       .dap-portal-menu button { justify-self:start; padding:4px 8px; cursor:pointer; }
     `;
@@ -1172,6 +1292,11 @@
       };
       panel.append(panelBody, resizeHandle);
       map().getContainer().append(panel);
+      nameLayer = element('div', null, 'dap-vertex-names');
+      nameLayer.setAttribute('aria-hidden', 'true');
+      nameLeaders = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      nameLayer.append(nameLeaders);
+      map().getContainer().append(nameLayer);
       commPanels = document.querySelectorAll('#chatcontrols, #chat, #chatinput');
       const fitPanel = () => { if (!panel.hidden && !panelDrag) placePanel(); };
       const chatResize = new ResizeObserver(fitPanel);
@@ -1183,6 +1308,13 @@
       L.DomEvent.disableClickPropagation(panel);
       L.DomEvent.disableScrollPropagation(panel);
       overlay = L.layerGroup().addTo(map());
+      const conflictPane = map().getPane('dap-conflicts') || map().createPane('dap-conflicts');
+      conflictPane.style.zIndex = 425;
+      conflictPane.style.pointerEvents = 'none';
+      conflictLayer = L.layerGroup()
+        .on('add', scheduleConflictPreview)
+        .on('remove', () => conflictLayer.clearLayers());
+      window.layerChooser.addOverlay(conflictLayer, displayName + ' · 冲突预览', { default: true });
       const selectionPane = map().getPane('dap-selection') || map().createPane('dap-selection');
       selectionPane.style.zIndex = 610;
       selectionPane.style.pointerEvents = 'none';
@@ -1194,31 +1326,33 @@
       window.addHook('pluginDrawTools', () => styleDrawnFields(layer()));
       styleDrawnFields(layer());
       window.IITC.toolbox.addButton({ label: displayName, action: () => {
-        styleDrawnFields(layer());
-        if (panel.hidden && current()) message = sendBaseline(current());
         panel.hidden = false;
         render();
       } });
 
       const status = mapStatus();
       mapLoaded = status ? ['done', 'out of date', 'errors', 'idle'].includes(status) : true;
+      map().on('movestart zoomstart', () => {
+        mapMoving = true;
+        nameLayer.style.opacity = '0';
+      });
       map().on('moveend zoomend', () => {
+        mapMoving = false;
+        scheduleNameLayout();
         const fetched = mapRequest()?.fetchedDataParams;
         if (fetched) mapLoaded = mapLoaded && fetched.mapZoom === map().getZoom() && fetched.bounds.contains(map().getBounds());
         scheduleRender();
       });
       map().on('resize', fitPanel);
-      map().on('draw:editstop draw:deletestop', () => {
-        if (!baselinePending) return;
-        setTimeout(() => {
-          if (!baselinePending) return;
-          message = sendBaseline(current());
-          render();
-        }, 0);
-      });
+      window.addHook('linkAdded', scheduleConflictPreview);
+      window.addHook('linkRemoved', scheduleConflictPreview);
       window.addHook('mapDataRefreshStart', () => { mapLoaded = false; scheduleRender(); });
-      window.addHook('mapDataRefreshEnd', () => { mapLoaded = true; scheduleRender(); });
-      window.addHook('portalSelected', scheduleRender);
+      window.addHook('mapDataRefreshEnd', () => { mapLoaded = true; scheduleConflictPreview(); scheduleRender(); });
+      window.addHook('portalSelected', () => {
+        focusedName = window.selectedPortal;
+        scheduleNameLayout();
+        scheduleRender();
+      });
       window.addHook('portalDetailsUpdated', scheduleRender);
     }
 

@@ -22,12 +22,6 @@ https://raw.githubusercontent.com/gomixo/ingress-stacked-triangles/main/double-a
   <img src="docs/images/add-external-plugin.png" alt="添加外部插件页面，支持粘贴脚本地址和上传文件" width="520">
 </p>
 
-### Tampermonkey 等脚本管理器
-
-先安装 [IITC 核心脚本和 Draw Tools](https://iitc.app/userscripts)，再打开 [嵌套三角安装地址](https://raw.githubusercontent.com/gomixo/ingress-stacked-triangles/main/double-anchor-planner.user.js)，在脚本管理器中确认安装。刷新 Intel 地图后，从 IITC 工具箱打开插件。
-
-如果你以前装过名为「固定双锚叠层规划」的试用版，请停用旧条目。使用同一个浏览器配置文件和 Intel 网址时，新版可以继续读取之前保存的锚点组、选区和历史。
-
 ## 使用
 
 ### 1. 选择锚点

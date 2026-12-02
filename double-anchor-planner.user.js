@@ -2,7 +2,7 @@
 // @name         嵌套三角
 // @id           double-anchor-planner@local
 // @namespace    local.ingress.double-anchor-planner
-// @version      0.4.6
+// @version      0.4.8
 // @description  Manage anchor groups and plan nested fields in IITC with Draw Tools.
 // @category     Layer
 // @depends      draw-tools@breunigs
@@ -17,6 +17,7 @@
     'use strict';
 
     const displayName = '嵌套三角';
+    const historyLimit = 3;
     const radians = Math.PI / 180;
     const epsilon = 1e-10;
     const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -280,6 +281,9 @@
         }
         pair.history.push({ time: entry.time, layers: entry.layers, reason: entry.reason, draft: planningDraft(snapshot) });
       }
+      for (const pair of pairs) {
+        pair.history = pair.history.sort((a, b) => b.time - a.time).slice(0, historyLimit);
+      }
       return { pairs, active: pairs.some(pair => pair.id === saved?.active) ? saved.active : null };
     }
 
@@ -304,6 +308,8 @@
     const mapRequest = () => window.IITC.map?.request || window.mapDataRequest;
     const mapStatus = () => mapRequest()?.getStatus?.()?.short;
     const current = () => state.pairs.find(pair => pair.id === state.active);
+    const snapshot = pair => pair && { id: pair.id, data: JSON.stringify(planningDraft(pair)) };
+    let savedDraft = snapshot(current());
     let panel, panelBody, resizeHandle, overlay, drawing, draft;
     let conflictLayer, conflictFrame;
     let plannedArcs = [];
@@ -313,7 +319,8 @@
     let nameFrame = 0;
     let mapMoving = false;
     let message = '';
-    const collapsed = new Set(state.active ? ['anchors', ...(current().regions.length ? ['regions'] : [])] : []);
+    let skippedListOpen = false;
+    const collapsed = new Set();
     let commPanels;
     let panelPosition = Number.isFinite(savedPosition?.x) && Number.isFinite(savedPosition?.y) ?
       { x: savedPosition.x, y: savedPosition.y } : { x: 49, y: 58 };
@@ -346,9 +353,10 @@
       return points;
     }
 
-    function save() {
+    function save(next = snapshot(current())) {
       try {
         window.localStorage.setItem(storageKey, JSON.stringify(state));
+        savedDraft = next;
         return true;
       } catch {
         message = '浏览器未能保存这次修改，请检查本地存储空间。';
@@ -356,9 +364,22 @@
       }
     }
 
-    function change(note = '') {
+    function change(note = '', reason = '调整前草案') {
       message = note;
-      save();
+      const pair = current();
+      const next = snapshot(pair);
+      const history = pair?.history;
+      if (savedDraft && next && next.id === savedDraft.id && next.data !== savedDraft.data) {
+        const previous = JSON.parse(savedDraft.data);
+        if (previous.regions.length) {
+          const entry = {
+            time: Date.now(), draft: previous, layers: makePlan({ ...pair, ...previous }).chain.length, reason
+          };
+          pair.history = [entry, ...history.filter(item => JSON.stringify(item.draft) !== savedDraft.data)]
+            .slice(0, historyLimit);
+        }
+      }
+      if (!save(next) && pair) pair.history = history;
       render();
     }
 
@@ -370,29 +391,15 @@
       state.active = pair?.id || null;
       draft = null;
       focusedName = null;
-      if (pair) collapsed.add('anchors');
-      else collapsed.delete('anchors');
-      if (pair?.regions.length) collapsed.add('regions');
-      else collapsed.delete('regions');
+      skippedListOpen = false;
+      collapsed.delete('regions');
       change(note);
     }
 
-    function remember(pair, plan, reason) {
-      if (!pair?.regions.length) return;
-      const snapshot = JSON.stringify(planningDraft(pair));
-      if (pair.history.some(item => JSON.stringify(item.draft) === snapshot)) return;
-      pair.history.unshift({ time: Date.now(), draft: JSON.parse(snapshot), layers: plan.chain.length, reason });
-    }
-
     function restore(pair, entry) {
-      remember(pair, makePlan(pair), '恢复前草案');
       Object.assign(pair, JSON.parse(JSON.stringify(entry.draft)));
-      if (pair.regions.length) {
-        collapsed.add('anchors');
-        collapsed.add('regions');
-      }
       map().fitBounds([pair.a, pair.b, ...pair.regions.flatMap(region => region.area)], { padding: [30, 30] });
-      change('已恢复本组历史规划为当前草案。');
+      change('已恢复本组历史规划为当前草案。', '恢复历史前');
     }
 
     function deletePair(pair) {
@@ -410,22 +417,11 @@
       selectPair(null, '已删除该锚点组。');
     }
 
-    function clearRegions(pair, plan) {
-      remember(pair, plan, '清空前草案');
-      pair.regions = [];
+    function resetPlanning(pair) {
       pair.pins = [];
       pair.excluded = [];
       pair.trial = null;
-      collapsed.delete('regions');
-      change('已清空本组选区，原草案已存入规划历史。');
-    }
-
-    function resetPlanning(pair, plan) {
-      remember(pair, plan, '恢复初始规划前');
-      pair.pins = [];
-      pair.excluded = [];
-      pair.trial = null;
-      change('已按本组选区恢复初始规划。');
+      change('已按本组选区恢复初始规划。', '恢复初始规划前');
     }
 
     function setAnchor() {
@@ -480,9 +476,6 @@
           const points = loadedPortals(area);
           const region = { id: id(), area, points };
           pair.regions.push(region);
-          collapsed.add('anchors');
-          if (points.length) collapsed.add('regions');
-          else collapsed.delete('regions');
           change(points.length ? '' : '选区已保存。放大地图后可补抓 Portal。');
         }
       });
@@ -506,13 +499,12 @@
     }
 
     function removeRegion(pair, region) {
-      if (pair.regions.length === 1) { clearRegions(pair, makePlan(pair)); return; }
       pair.regions = pair.regions.filter(entry => entry.id !== region.id);
       const remaining = listPortals(pair, true);
       pair.pins = pair.pins.filter(key => remaining.has(key));
       pair.excluded = pair.excluded.filter(key => remaining.has(key));
       if (pair.trial && !remaining.has(pair.trial.point)) pair.trial = null;
-      change('已移除选区。');
+      change('已移除选区。', '移除选区前');
     }
 
     function exclude(pair, point) {
@@ -807,7 +799,9 @@
       }
       const header = row(heading);
       header.classList.add('dap-section-head');
-      if (summary) {
+      if (summary instanceof Node) {
+        header.append(summary);
+      } else if (summary) {
         const caption = element('span', summary, 'dap-summary');
         caption.title = summary;
         header.classList.add('dap-compact-head');
@@ -910,6 +904,7 @@
       panel.classList.toggle('dap-drawing', !!drawing);
       resizeHandle.hidden = !!drawing;
       const pair = current();
+      if (!pair?.excluded.length) skippedListOpen = false;
       if (drawing) {
         setPreview(pair, null);
         panelBody.append(row(element('span', '在地图上圈选，点击起点闭合。'), button('取消', () => drawing.disable())));
@@ -946,23 +941,12 @@
       setConflictPlan(plan);
 
       const groups = element('section');
-      const newGroup = button('新建组', () => {
-        remember(pair, plan, '换组前草案');
-        selectPair(null);
-      }, !pair && !draft, 'dap-positive');
+      const newGroup = button('新建组', () => selectPair(null), !pair && !draft, 'dap-positive');
       const groupActions = actions(newGroup);
       if (pair) groupActions.append(button('删除本组', () => deletePair(pair), false, 'dap-remove'));
-      const baselineDirection = pair?.reverse ? 'A → B' : 'B → A';
-      const groupSummary = pair && collapsed.has('anchors') ? pairName(pair) + ' · ' + baselineDirection : '';
-      sectionHeader(groups, '锚点组', groupActions, pair ? 'anchors' : null, groupSummary);
-      panelBody.append(groups);
-
-      const groupBody = element('div');
-      groupBody.id = 'dap-anchors';
-      groupBody.hidden = !!pair && collapsed.has('anchors');
-      groups.append(groupBody);
+      let selector;
       if (state.pairs.length) {
-        const selector = element('select', null, 'dap-group-select');
+        selector = element('select', null, 'dap-group-select');
         selector.setAttribute('aria-label', '切换锚点组');
         const placeholder = new Option('选择已保存的锚点组', '');
         placeholder.disabled = true;
@@ -970,37 +954,35 @@
         for (const group of state.pairs) selector.append(new Option(pairName(group), group.id));
         selector.value = pair?.id || '';
         selector.onchange = () => selectPair(state.pairs.find(group => group.id === selector.value));
-        const groupRow = row(selector);
-        if (pair) {
-          const directionLabel = element('label', '底边方向 ');
-          const direction = element('select');
-          direction.append(new Option('B → A', '0'), new Option('A → B', '1'));
-          direction.value = pair.reverse ? '1' : '0';
-          direction.onchange = () => { pair.reverse = direction.value === '1'; change(); };
-          directionLabel.append(direction);
-          groupRow.append(element('span', meters(distance(pair.a, pair.b))), directionLabel);
-        }
-        groupBody.append(groupRow);
       }
+      sectionHeader(groups, '锚点组', groupActions, null, selector);
+      panelBody.append(groups);
 
       if (!pair) {
         const selected = selectedPortal();
         const first = draft?.a;
         const role = first ? 'B' : 'A';
-        groupBody.append(element('p', first ?
+        groups.append(element('p', first ?
           '第 2 步 · 在地图上点第二个 Portal，再选为 B。' :
           '第 1 步 · 在地图上点第一个 Portal，再选为 A。', 'dap-guide'));
-        if (first) groupBody.append(row(element('span', 'A · ' + first.title), button('重选 A', () => {
+        if (first) groups.append(row(element('span', 'A · ' + first.title), button('重选 A', () => {
           draft = null;
           message = '';
           render();
         })));
         const canUse = selected && (!first || validBaseline(first, selected));
-        groupBody.append(row(element('span', selected ? '当前 · ' + selected.title : '尚未选中 Portal'),
+        groups.append(row(element('span', selected ? '当前 · ' + selected.title : '尚未选中 Portal'),
           button('选为 ' + role, setAnchor, !canUse, 'dap-positive')));
       } else {
+        const directionLabel = element('label', '底边方向 ');
+        const direction = element('select');
+        direction.append(new Option('B → A', '0'), new Option('A → B', '1'));
+        direction.value = pair.reverse ? '1' : '0';
+        direction.onchange = () => { pair.reverse = direction.value === '1'; change(); };
+        directionLabel.append(direction);
+        groups.append(row(directionLabel, element('span', meters(distance(pair.a, pair.b)))));
         if (pair.history.length) {
-          const history = details(groupBody, '规划历史（' + pair.history.length + '）');
+          const history = details(groups, '规划历史（' + pair.history.length + '）');
           history.dataset.section = 'history';
           history.open = expanded;
           for (const entry of pair.history) {
@@ -1018,23 +1000,6 @@
     function renderPlan(pair, plan) {
       const hasRegions = pair.regions.length > 0;
       const regions = element('section');
-      const regionActions = actions(button('添加选区', drawRegion, false, hasRegions ? 'dap-positive' : 'dap-primary'),
-        button('保存草案', () => {
-          remember(pair, plan, '手动保存');
-          change('已保存到规划历史。');
-        }, !hasRegions, 'dap-save'),
-        button('清空选区', () => clearRegions(pair, plan), !hasRegions, 'dap-remove'));
-      const checked = pair.regions.filter(entry => entry.enabled !== false).length;
-      const regionSummary = hasRegions && collapsed.has('regions') ? '已勾选 ' + checked + ' / ' + pair.regions.length : '';
-      sectionHeader(regions, '选区', regionActions, 'regions', regionSummary);
-      if (!hasRegions) regions.append(element('p', '下一步 · 点击「添加选区」，在地图上圈出要规划的范围。', 'dap-guide'));
-      const regionBody = element('div');
-      regionBody.id = 'dap-regions';
-      regionBody.hidden = collapsed.has('regions');
-      regions.append(regionBody);
-      panelBody.append(regions);
-      if (!hasRegions) return;
-
       const sideLabel = element('label', '顶点侧 ');
       const side = element('select');
       for (const [value, caption] of [[0, '自动选侧'], [1, 'A → B 左侧'], [-1, 'A → B 右侧']]) {
@@ -1046,7 +1011,19 @@
         change();
       };
       sideLabel.append(side);
-      regionBody.append(row(sideLabel));
+      const regionActions = actions(sideLabel,
+        button('添加选区', drawRegion, false, hasRegions ? 'dap-positive' : 'dap-primary'));
+      const checked = pair.regions.filter(entry => entry.enabled !== false).length;
+      const regionSummary = hasRegions && collapsed.has('regions') ? '已勾选 ' + checked + ' / ' + pair.regions.length : '';
+      sectionHeader(regions, '选区', regionActions, 'regions', regionSummary);
+      if (!hasRegions) regions.append(element('p', '下一步 · 点击「添加选区」，在地图上圈出要规划的范围。', 'dap-guide'));
+      const regionBody = element('div');
+      regionBody.id = 'dap-regions';
+      regionBody.hidden = collapsed.has('regions');
+      regions.append(regionBody);
+      panelBody.append(regions);
+      if (!hasRegions) return;
+
       const choices = element('div', null, 'dap-region-choices');
       choices.setAttribute('role', 'group');
       choices.setAttribute('aria-label', '选区列表');
@@ -1076,7 +1053,7 @@
       });
       regionBody.append(choices, element('p', '已勾选范围内 ' + plan.points.size + ' 个去重 Portal'));
 
-      const outcome = element('section');
+      const outcome = element('section', null, 'dap-workspace');
       const outcomeActions = actions();
       if (plan.chain.length) {
         outcomeActions.append(button('锁定当前层', () => {
@@ -1086,15 +1063,11 @@
         }));
       }
       if (pair.pins.length || pair.excluded.length || pair.trial) {
-        outcomeActions.append(button('恢复初始规划', () => resetPlanning(pair, plan)));
+        outcomeActions.append(button('恢复初始规划', () => resetPlanning(pair)));
       }
-      if (pair.excluded.length) {
-        outcomeActions.append(button('恢复跳过点（' + pair.excluded.length + '）', () => {
-          pair.excluded = [];
-          change();
-        }));
-      }
+      const skipped = pair.excluded.length ? renderSkippedPortals(pair, outcomeActions) : null;
       sectionHeader(outcome, '规划区', outcomeActions);
+      if (skipped) outcome.append(skipped);
       panelBody.append(outcome);
       if (!plan.base.valid) outcome.append(element('p', '这两个锚点无法构成底边。'));
       else if (plan.invalidPins) outcome.append(element('p', '当前固定层或试选点无法叠层，可恢复初始规划。'));
@@ -1115,6 +1088,44 @@
           plan.keys.get(node.point.id), button('跳过', () => exclude(pair, node.point))
         ])
       ]);
+    }
+
+    function renderSkippedPortals(pair, toolbar) {
+      const toggle = button('恢复跳过点（' + pair.excluded.length + '）', () => {
+        skippedListOpen = !skippedListOpen;
+        render();
+        panel.querySelector('[aria-controls="dap-skipped"]')?.focus({ preventScroll: true });
+      });
+      toggle.setAttribute('aria-controls', 'dap-skipped');
+      toggle.setAttribute('aria-expanded', String(skippedListOpen));
+      toolbar.append(toggle);
+
+      const skipped = element('div', null, 'dap-skipped');
+      skipped.id = 'dap-skipped';
+      skipped.hidden = !skippedListOpen;
+      if (skipped.hidden) return skipped;
+      const portals = listPortals(pair, true);
+      const list = element('ul');
+      for (const id of pair.excluded) {
+        const title = portals.get(id)?.title || id;
+        const restore = button('恢复', () => {
+          pair.excluded = pair.excluded.filter(skippedId => skippedId !== id);
+          change('已撤回跳过「' + title + '」。');
+          panel.querySelector('[aria-controls="dap-skipped"]')?.focus({ preventScroll: true });
+        });
+        restore.setAttribute('aria-label', '恢复 ' + title);
+        const item = element('li', null, 'dap-row');
+        item.append(element('span', title, 'dap-skipped-name'), restore);
+        list.append(item);
+      }
+      skipped.append(list);
+      if (pair.excluded.length > 1) {
+        skipped.append(actions(button('全部恢复', () => {
+          pair.excluded = [];
+          change('已撤回所有跳过操作。');
+        })));
+      }
+      return skipped;
     }
 
     function placePanel(x = panelPosition.x, y = panelPosition.y) {
@@ -1200,6 +1211,10 @@
       #dap-panel h3 { margin:0; font-size:14px; color:#9be4e6; }
       #dap-panel section { padding:9px 11px; border-bottom:1px solid #345461; }
       #dap-panel section:last-child { border-bottom:0; }
+      #dap-panel section.dap-workspace { margin:10px 8px; border:1px solid #4d7382; border-top:3px solid #79cecf;
+        border-radius:6px; background:#183242; }
+      #dap-panel .dap-workspace h3 { color:#bbf5ef; font-size:15px; }
+      #dap-panel .dap-workspace thead { background:#122735; }
       #dap-panel p { margin:5px 0; }
       #dap-panel .dap-status { color:#ffdfaf; margin:0; padding:5px 11px; border-bottom:1px solid #345461; }
       #dap-panel .dap-summary { flex:1 1 96px; min-width:0; color:#bbced1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -1229,7 +1244,6 @@
       #dap-panel .dap-resize:focus-visible { outline-offset:-2px; }
       #dap-panel .dap-primary { background:#90e2ed; color:#102c38; border-color:#90e2ed; font-weight:650; }
       #dap-panel .dap-positive { background:#165147; color:#b7f4d7; border-color:#5a9b83; }
-      #dap-panel .dap-save { background:#1e4263; color:#c9e7ff; border-color:#5b88ad; }
       #dap-panel .dap-remove { background:#36282f; color:#ffc8c7; border-color:#aa676c; }
       #dap-panel .dap-fold { background:none; border:0; color:inherit; padding:1px 0; font-weight:650; }
       #dap-panel button.dap-link { background:none; border:0; color:#9be4e6; text-align:left;
@@ -1239,13 +1253,16 @@
         height:15px; accent-color:#65cabb; cursor:pointer; }
       #dap-panel .dap-region-label { flex:1 1 136px; gap:6px; cursor:pointer; }
       #dap-panel .dap-region-label small { margin-left:auto; color:#bbced1; font-size:.9em; }
+      #dap-panel .dap-skipped { padding:5px 8px; margin:5px 0; background:#172f3c; border-radius:5px; }
+      #dap-panel .dap-skipped ul { list-style:none; margin:0; padding:0; }
+      #dap-panel .dap-skipped-name { flex:1 1 120px; min-width:0; overflow-wrap:anywhere; }
       #dap-panel table { width:100%; border-collapse:collapse; margin:5px 0; }
       #dap-panel th,#dap-panel td { border-bottom:1px solid #345461; padding:3px 4px; text-align:left; }
       #dap-panel :is(th,td):nth-child(3) { text-align:center; }
       #dap-panel :is(th,td):last-child { text-align:right; }
       #dap-panel details { margin:5px 0; padding:4px 7px; background:#172f3c; border-radius:5px; }
       #dap-panel summary { cursor:pointer; }
-      #dap-panel .dap-group-select { max-width:100%; }
+      #dap-panel .dap-group-select { flex:1 1 155px; min-width:0; max-width:100%; }
       #dap-panel input[type=number] { width:3em; appearance:textfield; text-align:center; }
       #dap-panel input[type=number]::-webkit-inner-spin-button { appearance:none; margin:0; }
       #dap-panel input[type=color] { width:27px; padding:2px 3px; }
@@ -1322,7 +1339,8 @@
       regionPane.style.zIndex = 399;
       const labelPane = map().getPane('dap-region-labels') || map().createPane('dap-region-labels');
       labelPane.style.zIndex = 550;
-      if (saved && (Array.isArray(saved.history) || Array.isArray(saved.scans))) save();
+      const oversizedHistory = Array.isArray(saved?.pairs) && saved.pairs.some(pair => pair.history?.length > historyLimit);
+      if (oversizedHistory || Array.isArray(saved?.history) || Array.isArray(saved?.scans)) save();
       window.addHook('pluginDrawTools', () => styleDrawnFields(layer()));
       styleDrawnFields(layer());
       window.IITC.toolbox.addButton({ label: displayName, action: () => {

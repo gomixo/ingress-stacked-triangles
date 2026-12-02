@@ -1,0 +1,1242 @@
+// ==UserScript==
+// @name         嵌套三角
+// @id           double-anchor-planner@local
+// @namespace    local.ingress.double-anchor-planner
+// @version      0.4.3
+// @description  Manage anchor groups and plan nested fields in IITC with Draw Tools.
+// @category     Layer
+// @depends      draw-tools@breunigs
+// @match        https://intel.ingress.com/*
+// @grant        none
+// ==/UserScript==
+
+(function install() {
+  'use strict';
+
+  function wrapper(testing) {
+    'use strict';
+
+    const displayName = '嵌套三角';
+    const radians = Math.PI / 180;
+    const epsilon = 1e-10;
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const unit = v => {
+      const length = Math.hypot(...v);
+      return length > epsilon ? v.map(n => n / length) : null;
+    };
+    const edgeKey = (a, b) => a.id < b.id ? a.id + '_' + b.id : b.id + '_' + a.id;
+    const samePosition = (a, b) => a.id === b.id ||
+      (Math.abs(a.lat - b.lat) < 1e-7 && Math.abs(longitudeFrom(a.lng, b.lng)) < 1e-7);
+
+    function longitudeFrom(lng, origin) {
+      return (((lng - origin + 180) % 360) + 360) % 360 - 180;
+    }
+
+    function position(point) {
+      const lat = point.lat * radians;
+      const lng = point.lng * radians;
+      return [Math.cos(lat) * Math.cos(lng), Math.cos(lat) * Math.sin(lng), Math.sin(lat)];
+    }
+
+    function distance(a, b) {
+      return vectorDistance(position(a), position(b));
+    }
+
+    const vectorDistance = (a, b) => 6371000 * Math.atan2(Math.hypot(...cross(a, b)), dot(a, b));
+
+    const validBaseline = (a, b) => !samePosition(a, b) && Math.hypot(...cross(position(a), position(b))) > epsilon;
+
+    function territory(a, b, point) {
+      const A = position(a);
+      const B = position(b);
+      const P = position(point);
+      const ab = cross(A, B);
+      const signed = dot(ab, P);
+      const side = Math.abs(signed) <= epsilon * Math.hypot(...ab) ? 0 : Math.sign(signed);
+      const area = Math.atan2(Math.abs(signed), 1 + dot(A, B) + dot(B, P) + dot(P, A));
+      return { point, side, area, P, bp: unit(cross(B, P)), pa: unit(cross(P, A)) };
+    }
+
+    function inside(inner, outer) {
+      return inner.side === outer.side && inner.side !== 0 && !!outer.bp && !!outer.pa &&
+        dot(outer.bp, inner.P) * outer.side > epsilon && dot(outer.pa, inner.P) * outer.side > epsilon;
+    }
+
+    function pointInRegion(point, polygon) {
+      let insideRegion = false;
+      const x = longitudeFrom(point.lng, polygon[0].lng);
+      for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+        const a = polygon[j];
+        const b = polygon[i];
+        const ax = longitudeFrom(a.lng, polygon[0].lng);
+        const bx = longitudeFrom(b.lng, polygon[0].lng);
+        const det = (bx - ax) * (point.lat - a.lat) - (b.lat - a.lat) * (x - ax);
+        if (Math.abs(det) < 1e-12 && x >= Math.min(ax, bx) && x <= Math.max(ax, bx) &&
+          point.lat >= Math.min(a.lat, b.lat) && point.lat <= Math.max(a.lat, b.lat)) return true;
+        if ((a.lat > point.lat) !== (b.lat > point.lat) &&
+          x < ax + (bx - ax) * (point.lat - a.lat) / (b.lat - a.lat)) insideRegion = !insideRegion;
+      }
+      return insideRegion;
+    }
+
+    function better(a, b) {
+      return !b || a.pinned > b.pinned || (a.pinned === b.pinned &&
+        (a.layers > b.layers || (a.layers === b.layers && a.meters < b.meters)));
+    }
+
+    function longestChain(candidates, pins) {
+      const sorted = candidates.slice().sort((a, b) => a.area - b.area || a.point.id.localeCompare(b.point.id));
+      const scores = [];
+      let best;
+      for (let i = 0; i < sorted.length; i++) {
+        const node = sorted[i];
+        const pinned = Number(pins.has(node.point.id));
+        let score = { pinned, layers: 1, meters: 0, previous: -1, index: i };
+        for (let j = 0; j < i; j++) {
+          const before = scores[j];
+          if (before.pinned + pinned < score.pinned ||
+              (before.pinned + pinned === score.pinned && before.layers + 1 < score.layers) ||
+              !inside(sorted[j], node)) continue;
+          const candidate = {
+            pinned: before.pinned + pinned, layers: before.layers + 1,
+            meters: before.meters + vectorDistance(sorted[j].P, node.P), previous: j, index: i
+          };
+          if (better(candidate, score)) score = candidate;
+        }
+        scores.push(score);
+        if (better(score, best)) best = score;
+      }
+      if (!best || best.pinned !== pins.size) return { chain: [], invalidPins: pins.size > 0 };
+      const chain = [];
+      for (let pick = best.index; pick !== -1; pick = scores[pick].previous) chain.push(sorted[pick]);
+      return { chain: chain.reverse(), invalidPins: false };
+    }
+
+    function listPortals(pair, includeDisabled = false) {
+      const points = new Map();
+      for (const region of pair.regions) {
+        if (!includeDisabled && region.enabled === false) continue;
+        for (const point of region.points) points.set(point.id, point);
+      }
+      return points;
+    }
+
+    function planFields(pair, chain) {
+      // Draw the larger nested fields first so the small triangles stay on top.
+      const fields = chain.slice().reverse().map(({ point }) => ({
+        id: 'layer-' + point.id, points: [pair.a, pair.b, point], side: false
+      }));
+      for (let i = 1; i < chain.length; i++) {
+        const inner = chain[i - 1].point;
+        const outer = chain[i].point;
+        fields.push({ id: 'side-a-' + outer.id, points: [pair.a, inner, outer], side: true });
+        fields.push({ id: 'side-b-' + outer.id, points: [pair.b, inner, outer], side: true });
+      }
+      return fields;
+    }
+
+    function makePlan(pair) {
+      const [from, to] = pair.reverse ? [pair.a, pair.b] : [pair.b, pair.a];
+      const base = { from, to, valid: validBaseline(from, to) };
+      const points = listPortals(pair);
+      const excluded = new Set(pair.excluded);
+      const available = [];
+      for (const point of points.values()) {
+        if (samePosition(point, pair.a) || samePosition(point, pair.b)) continue;
+        const triangle = territory(pair.a, pair.b, point);
+        if (!triangle.side || !triangle.bp || !triangle.pa || (pair.side && triangle.side !== pair.side)) continue;
+        available.push(triangle);
+      }
+      const allPoints = pair.regions.some(region => region.enabled === false) ? listPortals(pair, true) : points;
+      const isUnchecked = id => !points.has(id) && allPoints.has(id);
+      const trial = pair.trial && !isUnchecked(pair.trial.point) ? pair.trial : null;
+      const pins = new Set((trial ? [trial.point] : pair.pins).filter(id => !isUnchecked(id)));
+      const automatic = available.filter(({ point }) => pins.has(point.id) ||
+        (!excluded.has(point.id) && point.id !== trial?.replaced));
+      const route = base.valid ? longestChain(automatic, pins) : { chain: [] };
+      route.chain.forEach((node, index) => {
+        const targets = [pair.a, pair.b];
+        if (index) targets.push(route.chain[index - 1].point);
+        node.edges = targets.map(target => ({ from: node.point, to: target }));
+      });
+      const edges = route.chain.length ? [base, ...route.chain.flatMap(node => node.edges)] : [];
+      const keys = new Map([pair.a, pair.b, ...route.chain.map(node => node.point)].map(point => [point.id, 0]));
+      for (const edge of edges) keys.set(edge.to.id, keys.get(edge.to.id) + 1);
+      return { ...route, base, available, edges, keys, points, fields: planFields(pair, route.chain) };
+    }
+
+    function tryPortal(pair, plan, index, point) {
+      const match = plan.available.find(node => node.point.id === point.id);
+      const original = plan.chain[index]?.point;
+      if (!original || !match || plan.chain.some((node, i) => i !== index && node.point.id === point.id)) return false;
+      if (original.id !== point.id) {
+        pair.pins = [];
+        pair.trial = { point: point.id, replaced: original.id };
+      }
+      return true;
+    }
+
+    const baselineId = 'local-double-anchor-draft-baseline';
+    const drawPrefix = pair => 'double-anchor-' + pair.id + '-';
+    const coordinates = points => points.map(({ lat, lng }) => ({ lat, lng }));
+    const defaultTransparency = 99;
+    const defaultColor = '#a24ac3';
+    const customColor = value => /^#[\da-f]{6}$/i.test(value) ? value : null;
+    const transparency = value => Number.isInteger(value) && value >= 90 && value <= 100 ? value : defaultTransparency;
+    const drawingColor = (drawTools, pair) => customColor(pair.color) || drawTools?.currentColor || defaultColor;
+
+    function styleDrawnFields(drawTools) {
+      if (!drawTools?.drawnItems || drawTools.editing) return;
+      for (const item of drawTools.drawnItems.getLayers()) {
+        const itemId = item._drawToolsId;
+        if (!itemId?.startsWith('double-anchor-') || !item.options?.fill) continue;
+        // Draw Tools preserves custom IDs and colors, while fill opacity is a runtime option.
+        const suffix = /~t(\d+)$/.exec(itemId);
+        const fillOpacity = drawTools.polygonOptions?.fillOpacity === 0 ? 0 : (100 - transparency(Number(suffix?.[1]))) / 100;
+        item.setStyle({ fillOpacity, weight: 1.5 });
+      }
+    }
+
+    function replaceDrawItems(drawTools, owns, items) {
+      const group = drawTools.drawnItems;
+      const old = group.getLayers().filter(owns);
+      if (!old.length && !items.length) return;
+      old.forEach(layer => group.removeLayer(layer));
+      try {
+        // Import also notifies Cross Links when the old draft is removed without a replacement.
+        drawTools.import(items);
+        drawTools.save();
+      } catch (error) {
+        for (const layer of group.getLayers()) {
+          if (owns(layer)) group.removeLayer(layer);
+        }
+        old.forEach(layer => group.addLayer(layer));
+        try { drawTools.import([]); drawTools.save(); } catch { /* Preserve the original error. */ }
+        throw error;
+      }
+    }
+
+    function drawBaseline(drawTools, pair) {
+      const owns = item => item._drawToolsId === baselineId;
+      const layers = drawTools.drawnItems.getLayers();
+      const items = [];
+      if (pair) {
+        const hasBothAnchors = item => {
+          const points = item.getLatLngs().flat(Infinity);
+          return [pair.a, pair.b].every(anchor => points.some(point => samePosition(anchor, point)));
+        };
+        const alreadyDrawn = layers.some(item => item._drawToolsId?.startsWith(drawPrefix(pair)) &&
+          item.getLatLngs && hasBothAnchors(item));
+        if (!alreadyDrawn) {
+          const currentLines = layers.filter(owns);
+          const color = drawingColor(drawTools, pair);
+          if (currentLines.length === 1 && currentLines[0].options?.color === color && hasBothAnchors(currentLines[0])) return;
+          items.push({ type: 'polyline', id: baselineId, color, latLngs: coordinates([pair.a, pair.b]) });
+        }
+      }
+      replaceDrawItems(drawTools, owns, items);
+    }
+
+    function drawPlan(drawTools, pair, fields) {
+      const prefix = drawPrefix(pair);
+      const suffix = '~t' + transparency(pair.transparency);
+      const color = drawingColor(drawTools, pair);
+      const items = fields.filter(field => !field.side).map(field => ({
+        type: 'polygon', id: prefix + field.id + suffix, color,
+        latLngs: coordinates(field.points)
+      }));
+      replaceDrawItems(drawTools, item => item._drawToolsId === baselineId || item._drawToolsId?.startsWith(prefix), items);
+      styleDrawnFields(drawTools);
+    }
+
+    function planningDraft({ side = 0, reverse = false, regions = [], pins = [], excluded = [], trial = null } = {}) {
+      return { side, reverse, regions, pins, excluded, trial };
+    }
+
+    function migrateState(saved) {
+      const pairs = Array.isArray(saved?.pairs) ? saved.pairs.map(pair => ({
+        id: pair.id, a: pair.a, b: pair.b, ...planningDraft(pair),
+        color: customColor(pair.color), transparency: transparency(pair.transparency),
+        history: Array.isArray(pair.history) ? pair.history.slice() : []
+      })) : [];
+      for (const entry of Array.isArray(saved?.history) ? saved.history : []) {
+        const snapshot = entry.pair;
+        if (!snapshot?.id || !snapshot.a || !snapshot.b) continue;
+        let pair = pairs.find(group => group.id === snapshot.id);
+        if (!pair) {
+          pair = {
+            id: snapshot.id, a: snapshot.a, b: snapshot.b, ...planningDraft(snapshot),
+            color: null, transparency: defaultTransparency, history: []
+          };
+          pairs.push(pair);
+        }
+        pair.history.push({ time: entry.time, layers: entry.layers, reason: entry.reason, draft: planningDraft(snapshot) });
+      }
+      return { pairs, active: pairs.some(pair => pair.id === saved?.active) ? saved.active : null };
+    }
+
+    if (testing) return {
+      distance, drawBaseline, drawPlan, makePlan, migrateState, pointInRegion, styleDrawnFields, tryPortal
+    };
+
+    const storageKey = 'iitc-double-anchor-planner-v1';
+    const positionKey = storageKey + '-panel-position';
+    const id = () => window.crypto.randomUUID();
+    let saved, savedPosition;
+    try {
+      saved = JSON.parse(window.localStorage.getItem(storageKey));
+    } catch { /* Use an empty workspace if the previous data is unreadable. */ }
+    try {
+      savedPosition = JSON.parse(window.localStorage.getItem(positionKey));
+    } catch { /* Use the default panel position. */ }
+    const state = migrateState(saved);
+
+    const map = () => window.map;
+    const layer = () => window.plugin.drawTools;
+    const mapRequest = () => window.IITC.map?.request || window.mapDataRequest;
+    const mapStatus = () => mapRequest()?.getStatus?.()?.short;
+    const current = () => state.pairs.find(pair => pair.id === state.active);
+    let panel, panelBody, resizeHandle, overlay, drawing, draft;
+    let message = '';
+    let showDraft = true;
+    const collapsed = new Set(state.active ? ['anchors', ...(current().regions.length ? ['regions'] : [])] : []);
+    let commPanels;
+    let panelPosition = Number.isFinite(savedPosition?.x) && Number.isFinite(savedPosition?.y) ?
+      { x: savedPosition.x, y: savedPosition.y } : { x: 49, y: 58 };
+    let preferredHeight = Number.isFinite(savedPosition?.height) && savedPosition.height > 0 ?
+      savedPosition.height : undefined;
+    let panelDrag;
+    let baselinePending = false;
+    let mapLoaded = false;
+    let refreshTimer;
+    let initialized = false;
+
+    function selectedPortal() {
+      return readPortal(window.selectedPortal, window.portals?.[window.selectedPortal]);
+    }
+
+    function readPortal(guid, marker) {
+      if (!guid || !marker?.getLatLng) return null;
+      const { lat, lng } = marker.getLatLng().wrap();
+      const title = marker.options.data?.title || window.IITC.portal?.details?.get(guid)?.title;
+      return { id: guid, lat, lng, title: title || lat.toFixed(6) + ', ' + lng.toFixed(6) };
+    }
+
+    function loadedPortals(area) {
+      const points = [];
+      const bounds = map().getBounds();
+      for (const [guid, marker] of Object.entries(window.portals || {})) {
+        if (!marker.getLatLng || !bounds.contains(marker.getLatLng())) continue;
+        const point = readPortal(guid, marker);
+        if (point && pointInRegion(point, area)) points.push(point);
+      }
+      return points;
+    }
+
+    function save() {
+      try {
+        window.localStorage.setItem(storageKey, JSON.stringify(state));
+        return true;
+      } catch {
+        message = '浏览器未能保存这次修改，请检查本地存储空间。';
+        return false;
+      }
+    }
+
+    function change(note = '') {
+      message = note;
+      showDraft = true;
+      save();
+      render();
+    }
+
+    function newPair(a, b) {
+      return { id: id(), a, b, ...planningDraft(), color: null, transparency: defaultTransparency, history: [] };
+    }
+
+    function selectPair(pair, note = '') {
+      state.active = pair?.id || null;
+      draft = null;
+      if (pair) collapsed.add('anchors');
+      else collapsed.delete('anchors');
+      if (pair?.regions.length) collapsed.add('regions');
+      else collapsed.delete('regions');
+      const drawNotice = sendBaseline(pair);
+      change([note, drawNotice].filter(Boolean).join(' '));
+    }
+
+    function remember(pair, plan, reason) {
+      if (!pair?.regions.length) return;
+      const snapshot = JSON.stringify(planningDraft(pair));
+      const entry = pair.history.find(item => JSON.stringify(item.draft) === snapshot);
+      if (entry) {
+        if (reason === '已上图') {
+          entry.reason = reason;
+          entry.layers = plan.chain.length;
+        }
+        return;
+      }
+      pair.history.unshift({ time: Date.now(), draft: JSON.parse(snapshot), layers: plan.chain.length, reason });
+    }
+
+    function restore(pair, entry) {
+      remember(pair, makePlan(pair), '恢复前草案');
+      Object.assign(pair, JSON.parse(JSON.stringify(entry.draft)));
+      if (pair.regions.length) {
+        collapsed.add('anchors');
+        collapsed.add('regions');
+      }
+      map().fitBounds([pair.a, pair.b, ...pair.regions.flatMap(region => region.area)], { padding: [30, 30] });
+      change('已恢复本组历史规划为当前草案。');
+    }
+
+    function deletePair(pair) {
+      if (!window.confirm('删除「' + pair.a.title + ' / ' + pair.b.title + '」？\n' +
+        '本组草案及 ' + pair.history.length + ' 条历史将被删除。已上图的三角形可在 Draw Tools 里管理。')) return;
+      const previous = state.pairs;
+      state.pairs = previous.filter(group => group.id !== pair.id);
+      state.active = null;
+      if (!save()) {
+        state.pairs = previous;
+        state.active = pair.id;
+        render();
+        return;
+      }
+      selectPair(null, '已删除该锚点组。');
+    }
+
+    function clearRegions(pair, plan) {
+      remember(pair, plan, '清空前草案');
+      pair.regions = [];
+      pair.pins = [];
+      pair.excluded = [];
+      pair.trial = null;
+      collapsed.delete('regions');
+      change('已清空本组选区，原草案已存入规划历史。');
+    }
+
+    function resetPlanning(pair, plan) {
+      remember(pair, plan, '恢复初始规划前');
+      pair.pins = [];
+      pair.excluded = [];
+      pair.trial = null;
+      change('已按本组选区恢复初始规划。');
+    }
+
+    function setAnchor() {
+      const point = selectedPortal();
+      if (!point) { message = '先在地图上选中一个 Portal。'; render(); return; }
+      if (!draft?.a) {
+        draft = { a: point };
+        message = '';
+        render();
+        return;
+      }
+      if (!validBaseline(draft.a, point)) {
+        message = '请选两个不同且可组成底边的 Portal。';
+        render();
+        return;
+      }
+      const key = edgeKey(draft.a, point);
+      const existing = state.pairs.find(pair => edgeKey(pair.a, pair.b) === key);
+      const pair = existing || newPair(draft.a, point);
+      if (!existing) state.pairs.push(pair);
+      selectPair(pair);
+    }
+
+    function drawRegion() {
+      const pair = current();
+      if (!pair || drawing) return;
+      if (!layer() || !L.Draw?.Polygon) { message = '请在 IITC 中启用 Draw Tools。'; render(); return; }
+      const trace = L.layerGroup().addTo(map());
+      (L.geodesicPolyline || L.polyline)(coordinates([pair.a, pair.b]), {
+        pane: 'dap-selection', className: 'dap-baseline-guide', color: '#ff6f79', weight: 3, interactive: false
+      }).addTo(trace);
+      const outline = L.polyline([], {
+        pane: 'dap-selection', className: 'dap-selection-outline', color: '#92ffff', interactive: false, weight: 4
+      }).addTo(trace);
+      const vertices = L.layerGroup().addTo(trace);
+      const DrawRegion = L.Draw.Polygon.extend({
+        _vertexChanged(latLng, added) {
+          L.Draw.Polygon.prototype._vertexChanged.call(this, latLng, added);
+          const points = this._poly.getLatLngs();
+          outline.setLatLngs(points);
+          vertices.clearLayers();
+          for (const point of points) {
+            L.circleMarker(point, {
+              pane: 'dap-selection', interactive: false, radius: 4,
+              weight: 2, color: '#92ffff', fillColor: '#183b4a', fillOpacity: 1
+            }).addTo(vertices);
+          }
+        },
+        _fireCreatedEvent() {
+          const area = this._poly.getLatLngs().map(({ lat, lng }) => ({ lat, lng }));
+          if (area.length < 3) return;
+          const points = loadedPortals(area);
+          const region = { id: id(), area, points };
+          pair.regions.push(region);
+          collapsed.add('anchors');
+          if (points.length) collapsed.add('regions');
+          else collapsed.delete('regions');
+          change(points.length ? '' : '选区已保存。放大地图后可补抓 Portal。');
+        }
+      });
+      const tool = new DrawRegion(map(), {
+        allowIntersection: false, showArea: false, repeatMode: false,
+        shapeOptions: { stroke: false, fill: false }
+      });
+      drawing = tool;
+      tool.once('disabled', () => { trace.remove(); drawing = null; render(); });
+      tool.enable();
+      render();
+    }
+
+    function refreshRegion(region) {
+      if (!mapLoaded) { message = '等地图加载完成后再补抓。'; render(); return; }
+      const previous = new Map(region.points.map(point => [point.id, point]));
+      for (const point of loadedPortals(region.area)) previous.set(point.id, point);
+      const added = previous.size - region.points.length;
+      region.points = [...previous.values()];
+      change('选区本次新增 ' + added + ' 个 Portal。');
+    }
+
+    function removeRegion(pair, region) {
+      if (pair.regions.length === 1) { clearRegions(pair, makePlan(pair)); return; }
+      pair.regions = pair.regions.filter(entry => entry.id !== region.id);
+      const remaining = listPortals(pair, true);
+      pair.pins = pair.pins.filter(key => remaining.has(key));
+      pair.excluded = pair.excluded.filter(key => remaining.has(key));
+      if (pair.trial && !remaining.has(pair.trial.point)) pair.trial = null;
+      change('已移除选区。');
+    }
+
+    function exclude(pair, point) {
+      if (!pair.excluded.includes(point.id)) pair.excluded.push(point.id);
+      pair.pins = pair.pins.filter(key => key !== point.id);
+      if (pair.trial?.point === point.id) pair.trial = null;
+      change('已跳过 ' + point.title + '。');
+    }
+
+    function setRegionEnabled(region, enabled) {
+      if (enabled) delete region.enabled;
+      else region.enabled = false;
+      change();
+    }
+
+    function setPreview(pair, plan) {
+      overlay.clearLayers();
+      if (panel.hidden || !pair) return;
+      const latLng = point => [point.lat, point.lng];
+      const label = (text, point, options = {}) => L.marker(latLng(point), {
+        icon: L.divIcon({ className: 'dap-map-marker', html: text, iconSize: [27, 27], iconAnchor: [13, 13] }),
+        title: options.title || point.title, ...options
+      }).addTo(overlay);
+
+      pair.regions.forEach((region, index) => {
+        const enabled = region.enabled !== false;
+        const toggle = () => setRegionEnabled(region, !enabled);
+        L.polygon(region.area, {
+          pane: 'dap-regions', className: 'dap-selection-outline', color: enabled ? '#9cf9ec' : '#a0a6aa',
+          opacity: enabled ? 1 : 0.65, weight: 2, dashArray: enabled ? null : '8 5',
+          fillOpacity: enabled ? 0.1 : 0.025,
+          interactive: !drawing, bubblingMouseEvents: false
+        }).addTo(overlay).on('click', toggle);
+        // Keep the selection label off the middle, where the planned Portal markers can cover it.
+        const edge = region.area.reduce((top, point) => point.lat > top.lat ? point : top);
+        const title = '选区 ' + (index + 1);
+        const marker = label(title, edge, {
+          pane: 'dap-region-labels', title: drawing ? title : title + (enabled ? ' · 点击取消勾选' : ' · 点击勾选'),
+          interactive: !drawing, keyboard: !drawing, bubblingMouseEvents: false,
+          icon: L.divIcon({
+            className: 'dap-area-marker' + (enabled ? '' : ' dap-area-unchecked'), html: title,
+            iconSize: [52, 24], iconAnchor: [26, 25]
+          })
+        }).on('click', toggle);
+        if (!drawing) marker.getElement()?.setAttribute('aria-pressed', String(enabled));
+      });
+      if (drawing || !showDraft) return;
+      label('A', pair.a, { interactive: false });
+      label('B', pair.b, { interactive: false });
+      const color = drawingColor(layer(), pair);
+      const fillOpacity = (100 - transparency(pair.transparency)) / 100;
+      for (const field of plan.fields) {
+        if (field.side) continue;
+        (L.geodesicPolygon || L.polygon)(field.points.map(latLng), {
+          color, weight: 1.5, fillOpacity, interactive: false
+        }).addTo(overlay);
+      }
+      plan.chain.forEach((node, index) => {
+        const marker = label(String(index + 1), node.point, {
+          draggable: true, title: (index + 1) + ' · ' + node.point.title + ' · 点击选中，拖动换点'
+        });
+        const menu = element('div', null, 'dap-portal-menu');
+        menu.append(element('strong', (index + 1) + ' · ' + node.point.title),
+          button('跳过此点', () => exclude(pair, node.point)));
+        marker.bindPopup(menu, { autoPan: false });
+        marker.on('click', () => {
+          const renderDetails = window.IITC.portal?.display?.renderDetails || window.renderPortalDetails;
+          renderDetails?.(node.point.id);
+        });
+        marker.on('popupopen', () => { pointMenuOpen = true; clearTimeout(refreshTimer); });
+        marker.on('popupclose', () => { pointMenuOpen = false; });
+        marker.on('dragstart', () => { dragging = true; });
+        marker.on('dragend', () => {
+          dragging = false;
+          const target = map().latLngToContainerPoint(marker.getLatLng());
+          const nearby = plan.available.map(candidate => ({
+            candidate, pixels: map().latLngToContainerPoint(latLng(candidate.point)).distanceTo(target)
+          })).sort((a, b) => a.pixels - b.pixels);
+          const nearest = nearby[0];
+          const valid = nearest?.pixels <= 30 && tryPortal(pair, plan, index, nearest.candidate.point);
+          if (!valid) {
+            message = '请拖到 30 像素内、选区中尚未编号的 Portal。';
+            render();
+            return;
+          }
+          const point = nearest.candidate.point;
+          if (point.id === node.point.id) { marker.setLatLng(latLng(node.point)); return; }
+          change('已换为 ' + point.title + '。');
+        });
+      });
+    }
+
+    function sendBaseline(pair) {
+      const drawTools = layer();
+      baselinePending = false;
+      if (!drawTools?.import || !drawTools.drawnItems || typeof drawTools.save !== 'function') {
+        return pair ? '启用 Draw Tools 后可自动显示底边。' : '';
+      }
+      if (drawTools.editing) {
+        baselinePending = true;
+        return pair ? 'Draw Tools 编辑结束后将显示底边。' : '';
+      }
+      try {
+        drawBaseline(drawTools, pair);
+        if (pair) drawTools.drawnItems.addTo(map());
+        return '';
+      } catch (error) {
+        console.error(displayName + ' · 自动显示底边', error);
+        return pair ? '底边写入 Draw Tools 失败，重新打开面板可重试。' : '';
+      }
+    }
+
+    function confirm(pair, plan) {
+      const drawTools = layer();
+      if (!plan.chain.length || drawing) return;
+      if (!drawTools?.import || !drawTools.drawnItems || typeof drawTools.save !== 'function') {
+        message = '请在 IITC 中启用 Draw Tools。';
+        render();
+        return;
+      }
+      if (drawTools.editing) {
+        message = '请先完成 Draw Tools 里的编辑，再确认上图。';
+        render();
+        return;
+      }
+      try {
+        drawPlan(drawTools, pair, plan.fields);
+      } catch (error) {
+        console.error(displayName + ' · Draw Tools', error);
+        message = 'Draw Tools 写入失败，可保留草案后重试。';
+        render();
+        return;
+      }
+      drawTools.drawnItems.addTo(map());
+      showDraft = false;
+      remember(pair, plan, '已上图');
+      message = '已写入 Draw Tools · ' + plan.chain.length + ' 个共底三角形。';
+      save();
+      render();
+    }
+
+    function element(tag, content, className) {
+      const node = document.createElement(tag);
+      if (content != null) node.textContent = content;
+      if (className) node.className = className;
+      return node;
+    }
+
+    function button(text, action, disabled = false, className) {
+      const node = element('button', text, className);
+      node.type = 'button';
+      node.disabled = !!disabled;
+      node.onclick = event => {
+        event.stopPropagation();
+        action();
+      };
+      return node;
+    }
+
+    function row(...content) {
+      const node = element('div', null, 'dap-row');
+      node.append(...content);
+      return node;
+    }
+
+    function actions(...content) {
+      const node = row(...content);
+      node.classList.add('dap-actions');
+      return node;
+    }
+
+    function sectionHeader(parent, title, controls, key, summary = '') {
+      const heading = element('h3');
+      if (key) {
+        const isOpen = !collapsed.has(key);
+        const toggle = button((isOpen ? '▾ ' : '▸ ') + title, () => {
+          if (isOpen) collapsed.add(key);
+          else collapsed.delete(key);
+          render();
+          panel.querySelector('[aria-controls="dap-' + key + '"]')?.focus({ preventScroll: true });
+        }, false, 'dap-fold');
+        toggle.setAttribute('aria-controls', 'dap-' + key);
+        toggle.setAttribute('aria-expanded', String(isOpen));
+        heading.append(toggle);
+      } else {
+        heading.textContent = title;
+      }
+      const header = row(heading);
+      header.classList.add('dap-section-head');
+      if (summary) {
+        const caption = element('span', summary, 'dap-summary');
+        caption.title = summary;
+        header.classList.add('dap-compact-head');
+        header.append(caption);
+      }
+      header.append(controls);
+      parent.append(header);
+    }
+
+    function details(parent, title) {
+      const box = element('details');
+      box.append(element('summary', title));
+      parent.append(box);
+      return box;
+    }
+
+    function table(parent, headers, rows) {
+      const elementTable = element('table');
+      const head = elementTable.createTHead().insertRow();
+      for (const title of headers) {
+        const cell = element('th', title);
+        cell.scope = 'col';
+        head.append(cell);
+      }
+      const body = elementTable.createTBody();
+      for (const values of rows) {
+        const line = body.insertRow();
+        for (const value of values) {
+          const cell = line.insertCell();
+          if (value instanceof Node) cell.append(value);
+          else cell.textContent = value;
+        }
+      }
+      parent.append(elementTable);
+    }
+
+    const meters = value => value < 1000 ? Math.round(value) + ' 米' : (value / 1000).toFixed(2) + ' 公里';
+    const pairName = pair => pair.a.title + ' / ' + pair.b.title;
+
+    function jump(point) {
+      map().panTo([point.lat, point.lng]);
+    }
+
+    function renderExport(pair, plan) {
+      const colorLabel = element('label', '颜色 ');
+      const mode = element('select');
+      mode.append(new Option('沿用 Draw Tools', 'default'), new Option('自定义', 'custom'));
+      mode.value = pair.color ? 'custom' : 'default';
+      const colorPicker = element('input');
+      colorPicker.type = 'color';
+      colorPicker.value = customColor(drawingColor(layer(), pair)) || defaultColor;
+      colorPicker.hidden = !pair.color;
+      colorPicker.setAttribute('aria-label', '自定义上图颜色');
+      colorLabel.append(mode);
+      mode.onchange = () => {
+        pair.color = mode.value === 'custom' ? colorPicker.value : null;
+        colorPicker.hidden = !pair.color;
+        updateAppearance();
+      };
+      colorPicker.onchange = () => {
+        pair.color = colorPicker.value;
+        updateAppearance();
+      };
+      const opacity = element('input');
+      opacity.type = 'number';
+      opacity.min = 90;
+      opacity.max = 100;
+      opacity.value = transparency(pair.transparency);
+      opacity.title = '100% 时只画轮廓';
+      opacity.onchange = () => {
+        pair.transparency = transparency(opacity.valueAsNumber);
+        opacity.value = pair.transparency;
+        updateAppearance();
+      };
+      const transparencyLabel = element('label', '透明度 ');
+      transparencyLabel.append(opacity, '%');
+
+      function updateAppearance() {
+        if (save()) {
+          setPreview(pair, plan);
+        } else {
+          render();
+        }
+      }
+
+      const controls = actions(colorLabel, colorPicker, transparencyLabel,
+        button('添加到 Draw Tools', () => confirm(pair, plan), !plan.chain.length, 'dap-primary'));
+      controls.classList.add('dap-export');
+      return controls;
+    }
+
+    function render() {
+      if (!panel || panel.hidden || dragging || panelDrag) return;
+      clearTimeout(refreshTimer);
+      const expanded = panel.querySelector('details[open]')?.dataset.section === 'history';
+      const scrollTop = panelBody.scrollTop;
+      panelBody.replaceChildren();
+      panel.classList.toggle('dap-drawing', !!drawing);
+      resizeHandle.hidden = !!drawing;
+      const pair = current();
+      if (drawing) {
+        setPreview(pair, null);
+        panelBody.append(row(element('span', '在地图上圈选，点击起点闭合。'), button('取消', () => drawing.disable())));
+        placePanel();
+        return;
+      }
+      const plan = pair && makePlan(pair);
+
+      const header = element('header', null, 'dap-toolbar');
+      const title = element('h2', displayName);
+      const grip = element('div', null, 'dap-grip');
+      const handle = element('span', '⠿');
+      handle.setAttribute('aria-hidden', 'true');
+      grip.append(handle, title);
+      grip.title = '拖动面板';
+      grip.onpointerdown = startPanelDrag;
+      const close = button('×', () => {
+        panel.hidden = true;
+        overlay.clearLayers();
+      }, false, 'dap-close');
+      close.setAttribute('aria-label', '关闭');
+      header.append(row(grip, close));
+      if (plan?.chain.length) header.append(renderExport(pair, plan));
+      panelBody.append(header);
+      if (message) {
+        const status = element('p', message, 'dap-status');
+        status.setAttribute('role', 'status');
+        panelBody.append(status);
+      }
+
+      setPreview(pair, plan);
+
+      const groups = element('section');
+      const newGroup = button('新建组', () => {
+        remember(pair, plan, '换组前草案');
+        selectPair(null);
+      }, !pair && !draft, 'dap-positive');
+      const groupActions = actions(newGroup);
+      if (pair) groupActions.append(button('删除本组', () => deletePair(pair), false, 'dap-remove'));
+      const baselineDirection = pair?.reverse ? 'A → B' : 'B → A';
+      const groupSummary = pair && collapsed.has('anchors') ? pairName(pair) + ' · ' + baselineDirection : '';
+      sectionHeader(groups, '锚点组', groupActions, pair ? 'anchors' : null, groupSummary);
+      panelBody.append(groups);
+
+      const groupBody = element('div');
+      groupBody.id = 'dap-anchors';
+      groupBody.hidden = !!pair && collapsed.has('anchors');
+      groups.append(groupBody);
+      if (state.pairs.length) {
+        const selector = element('select', null, 'dap-group-select');
+        selector.setAttribute('aria-label', '切换锚点组');
+        const placeholder = new Option('选择已保存的锚点组', '');
+        placeholder.disabled = true;
+        selector.append(placeholder);
+        for (const group of state.pairs) selector.append(new Option(pairName(group), group.id));
+        selector.value = pair?.id || '';
+        selector.onchange = () => selectPair(state.pairs.find(group => group.id === selector.value));
+        const groupRow = row(selector);
+        if (pair) {
+          const directionLabel = element('label', '底边方向 ');
+          const direction = element('select');
+          direction.append(new Option('B → A', '0'), new Option('A → B', '1'));
+          direction.value = pair.reverse ? '1' : '0';
+          direction.onchange = () => { pair.reverse = direction.value === '1'; change(); };
+          directionLabel.append(direction);
+          groupRow.append(element('span', meters(distance(pair.a, pair.b))), directionLabel);
+        }
+        groupBody.append(groupRow);
+      }
+
+      if (!pair) {
+        const selected = selectedPortal();
+        const first = draft?.a;
+        const role = first ? 'B' : 'A';
+        groupBody.append(element('p', first ?
+          '第 2 步 · 在地图上点第二个 Portal，再选为 B。' :
+          '第 1 步 · 在地图上点第一个 Portal，再选为 A。', 'dap-guide'));
+        if (first) groupBody.append(row(element('span', 'A · ' + first.title), button('重选 A', () => {
+          draft = null;
+          message = '';
+          render();
+        })));
+        const canUse = selected && (!first || validBaseline(first, selected));
+        groupBody.append(row(element('span', selected ? '当前 · ' + selected.title : '尚未选中 Portal'),
+          button('选为 ' + role, setAnchor, !canUse, 'dap-positive')));
+      } else {
+        if (pair.history.length) {
+          const history = details(groupBody, '规划历史（' + pair.history.length + '）');
+          history.dataset.section = 'history';
+          history.open = expanded;
+          for (const entry of pair.history) {
+            history.append(row(element('span', entry.layers + ' 层'),
+              element('small', entry.reason + ' · ' + new Date(entry.time).toLocaleString()),
+              button('恢复为草案', () => restore(pair, entry))));
+          }
+        }
+        renderPlan(pair, plan);
+      }
+      placePanel();
+      panelBody.scrollTop = scrollTop;
+    }
+
+    function renderPlan(pair, plan) {
+      const hasRegions = pair.regions.length > 0;
+      const regions = element('section');
+      const regionActions = actions(button('添加选区', drawRegion, false, hasRegions ? 'dap-positive' : 'dap-primary'),
+        button('保存草案', () => {
+          remember(pair, plan, '手动保存');
+          change('已保存到规划历史。');
+        }, !hasRegions, 'dap-save'),
+        button('清空选区', () => clearRegions(pair, plan), !hasRegions, 'dap-remove'));
+      const checked = pair.regions.filter(entry => entry.enabled !== false).length;
+      const regionSummary = hasRegions && collapsed.has('regions') ? '已勾选 ' + checked + ' / ' + pair.regions.length : '';
+      sectionHeader(regions, '选区', regionActions, 'regions', regionSummary);
+      if (!hasRegions) regions.append(element('p', '下一步 · 点击「添加选区」，在地图上圈出要规划的范围。', 'dap-guide'));
+      const regionBody = element('div');
+      regionBody.id = 'dap-regions';
+      regionBody.hidden = collapsed.has('regions');
+      regions.append(regionBody);
+      panelBody.append(regions);
+      if (!hasRegions) return;
+
+      const sideLabel = element('label', '顶点侧 ');
+      const side = element('select');
+      for (const [value, caption] of [[0, '自动选侧'], [1, 'A → B 左侧'], [-1, 'A → B 右侧']]) {
+        side.append(new Option(caption, value));
+      }
+      side.value = pair.side;
+      side.onchange = () => {
+        pair.side = Number(side.value);
+        change();
+      };
+      sideLabel.append(side);
+      regionBody.append(row(sideLabel));
+      const choices = element('div', null, 'dap-region-choices');
+      choices.setAttribute('role', 'group');
+      choices.setAttribute('aria-label', '选区列表');
+      pair.regions.forEach((region, index) => {
+        const title = '选区 ' + (index + 1);
+        const include = element('input');
+        include.type = 'checkbox';
+        include.checked = region.enabled !== false;
+        include.dataset.regionToggle = index;
+        include.setAttribute('aria-label', '将' + title + '纳入规划');
+        include.title = '将' + title + '纳入规划';
+        include.onchange = () => {
+          setRegionEnabled(region, include.checked);
+          panel.querySelector('[data-region-toggle="' + index + '"]')?.focus({ preventScroll: true });
+        };
+        const choice = element('label', null, 'dap-region-label');
+        choice.append(include, element('span', title), element('small', region.points.length + ' 个 Portal'));
+        const locate = button('定位', () => map().fitBounds(region.area, { padding: [30, 30] }));
+        const refresh = button('补抓 Portal', () => refreshRegion(region), !mapLoaded);
+        const remove = button('移除', () => removeRegion(pair, region), false, 'dap-remove');
+        locate.setAttribute('aria-label', '定位' + title);
+        refresh.setAttribute('aria-label', '补抓' + title + '的 Portal');
+        remove.setAttribute('aria-label', '移除' + title);
+        const entry = row(choice, actions(locate, refresh, remove));
+        entry.classList.add('dap-region-entry');
+        choices.append(entry);
+      });
+      regionBody.append(choices, element('p', '已勾选范围内 ' + plan.points.size + ' 个去重 Portal'));
+
+      const outcome = element('section');
+      const outcomeActions = actions();
+      if (plan.chain.length) {
+        outcomeActions.append(button('锁定当前层', () => {
+          pair.pins = plan.chain.map(node => node.point.id);
+          pair.trial = null;
+          change('已锁定当前各层。');
+        }));
+      }
+      if (pair.pins.length || pair.excluded.length || pair.trial) {
+        outcomeActions.append(button('恢复初始规划', () => resetPlanning(pair, plan)));
+      }
+      if (pair.excluded.length) {
+        outcomeActions.append(button('恢复跳过点（' + pair.excluded.length + '）', () => {
+          pair.excluded = [];
+          change();
+        }));
+      }
+      sectionHeader(outcome, '规划区', outcomeActions);
+      panelBody.append(outcome);
+      if (!plan.base.valid) outcome.append(element('p', '这两个锚点无法构成底边。'));
+      else if (plan.invalidPins) outcome.append(element('p', '当前固定层或试选点无法叠层，可恢复初始规划。'));
+      else if (!plan.chain.length) {
+        const hasEnabledRegion = pair.regions.some(entry => entry.enabled !== false);
+        outcome.append(element('p', hasEnabledRegion ?
+          '已勾选的选区没有可叠层的顶点。' : '勾选至少一个选区以生成规划。'));
+      }
+      if (!plan.chain.length) return;
+
+      outcome.append(element('p', '当前规划 · ' + plan.chain.length + ' 层 · ' + (plan.fields.length - plan.chain.length) + ' 个侧三角 · ' +
+        plan.edges.length + ' 条 Link'));
+      table(outcome, ['顺序', 'Portal', '总需钥匙', '操作'], [
+        ['A', button(pair.a.title, () => jump(pair.a), false, 'dap-link'), plan.keys.get(pair.a.id), ''],
+        ['B', button(pair.b.title, () => jump(pair.b), false, 'dap-link'), plan.keys.get(pair.b.id), ''],
+        ...plan.chain.map((node, index) => [
+          String(index + 1), button(node.point.title, () => jump(node.point), false, 'dap-link'),
+          plan.keys.get(node.point.id), button('跳过', () => exclude(pair, node.point))
+        ])
+      ]);
+    }
+
+    function placePanel(x = panelPosition.x, y = panelPosition.y) {
+      const container = map().getContainer();
+      const clamp = (value, limit) => Math.max(0, Math.min(value, limit));
+      const left = clamp(x, container.clientWidth - panel.offsetWidth);
+      const mapRect = container.getBoundingClientRect();
+      const panelLeft = mapRect.left + left;
+      let bottom = Math.min(container.clientHeight, window.innerHeight - mapRect.top);
+      for (const comm of commPanels) {
+        const rect = comm.getBoundingClientRect();
+        if (!rect.height || rect.bottom <= mapRect.top || rect.left >= panelLeft + panel.offsetWidth || rect.right <= panelLeft) continue;
+        const top = rect.top - mapRect.top;
+        if (top >= 64) bottom = Math.min(bottom, top);
+      }
+      const customHeight = drawing ? undefined : preferredHeight;
+      const height = customHeight ?? Math.min(500, Math.round(container.clientHeight * 0.65));
+      const visibleHeight = Math.min(panelBody.scrollHeight + resizeHandle.offsetHeight + 2, height, 220);
+      panelPosition = {
+        x: left,
+        y: clamp(y, bottom - visibleHeight - 8)
+      };
+      panel.style.left = panelPosition.x + 'px';
+      panel.style.top = panelPosition.y + 'px';
+      const availableHeight = Math.max(0, Math.min(height, bottom - panelPosition.y - 8));
+      panel.style.maxHeight = availableHeight + 'px';
+      panel.style.height = customHeight ? availableHeight + 'px' : '';
+    }
+
+    function rememberPanelPosition() {
+      try {
+        window.localStorage.setItem(positionKey, JSON.stringify({ ...panelPosition, height: preferredHeight }));
+      } catch { /* The layout still applies in this session. */ }
+    }
+
+    function resizePanel(height) {
+      preferredHeight = Math.max(150, height);
+      placePanel();
+      preferredHeight = panel.offsetHeight;
+    }
+
+    function startPanelDrag(event, resizing = false) {
+      if (event.button !== 0 || panelDrag) return;
+      event.preventDefault();
+      event.stopPropagation();
+      clearTimeout(refreshTimer);
+      const { pointerId } = event;
+      const events = new AbortController();
+      const { clientX, clientY } = event;
+      const startHeight = panel.offsetHeight;
+      const { x, y } = panelPosition;
+      panelDrag = true;
+      window.addEventListener('pointermove', move => {
+        if (move.pointerId !== pointerId) return;
+        if (resizing) {
+          const height = startHeight + move.clientY - clientY;
+          if (height !== panel.offsetHeight) resizePanel(height);
+        } else {
+          placePanel(x + move.clientX - clientX, y + move.clientY - clientY);
+        }
+      }, { signal: events.signal });
+      const finish = end => {
+        if ('pointerId' in end && end.pointerId !== pointerId) return;
+        events.abort();
+        panelDrag = false;
+        rememberPanelPosition();
+        scheduleRender();
+      };
+      for (const name of ['pointerup', 'pointercancel', 'blur']) {
+        window.addEventListener(name, finish, { signal: events.signal });
+      }
+    }
+
+    const styles = `
+      #dap-panel { position:absolute; z-index:900; box-sizing:border-box;
+        display:flex; flex-direction:column; width:min(560px, calc(100% - 12px)); max-height:min(500px,65%); overflow:hidden;
+        color:#e9f5f6; background:#10222d; border:1px solid #628897; border-radius:9px;
+        box-shadow:0 6px 24px #0008; font:13px/1.45 system-ui,sans-serif; }
+      #dap-panel[hidden], #dap-panel [hidden] { display:none; }
+      #dap-panel.dap-drawing { width:auto; max-width:calc(100% - 12px); padding:4px 9px; }
+      #dap-panel h2 { margin:0; font-size:17px; color:#ffda68; }
+      #dap-panel h3 { margin:0; font-size:14px; color:#9be4e6; }
+      #dap-panel section { padding:9px 11px; border-bottom:1px solid #345461; }
+      #dap-panel section:last-child { border-bottom:0; }
+      #dap-panel p { margin:5px 0; }
+      #dap-panel .dap-status { color:#ffdfaf; margin:0; padding:5px 11px; border-bottom:1px solid #345461; }
+      #dap-panel .dap-summary { flex:1 1 96px; min-width:0; color:#bbced1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+      #dap-panel .dap-guide { color:#c0efe6; }
+      #dap-panel .dap-row { display:flex; align-items:center; flex-wrap:wrap; gap:4px 7px; margin:4px 0; }
+      #dap-panel .dap-actions { justify-content:flex-end; margin:0 0 0 auto; }
+      #dap-panel .dap-section-head { justify-content:space-between; margin:0 0 6px; }
+      #dap-panel .dap-compact-head { margin:0; }
+      #dap-panel .dap-toolbar { position:sticky; top:0; z-index:2; background:#172f3c; }
+      #dap-panel .dap-toolbar > .dap-row { margin:0; padding:6px 10px; border-bottom:1px solid #345461; }
+      #dap-panel .dap-grip { display:flex; align-items:center; flex:1; gap:6px; min-height:29px;
+        cursor:move; touch-action:none; user-select:none; color:#bbced1; }
+      #dap-panel .dap-close { min-width:28px; font-size:17px; line-height:1; }
+      #dap-panel .dap-toolbar .dap-export { background:#10222d; }
+      #dap-panel label { display:inline-flex; flex-wrap:wrap; align-items:center; gap:4px; }
+      #dap-panel button,#dap-panel select,#dap-panel input { font:inherit; box-sizing:border-box;
+        padding:4px 7px; min-height:27px; border:1px solid #628897; border-radius:5px;
+        color:#e9f5f6; background:#172f3c; }
+      #dap-panel button,#dap-panel select,#dap-panel input[type=color] { cursor:pointer; }
+      #dap-panel button { white-space:nowrap; }
+      #dap-panel button:disabled { cursor:default; opacity:.55; }
+      #dap-panel :is(button,select,input):focus-visible { outline:2px solid #fff3a8; outline-offset:1px; }
+      #dap-panel .dap-content { flex:1 1 auto; min-height:0; overflow:auto; }
+      #dap-panel .dap-resize { flex:none; min-height:12px; padding:0; border:0; border-top:1px solid #345461;
+        border-radius:0; background:#172f3c; cursor:ns-resize; touch-action:none; }
+      #dap-panel .dap-resize::before { content:''; display:block; width:30px; height:2px; margin:auto; background:#83b7bc; }
+      #dap-panel .dap-resize:focus-visible { outline-offset:-2px; }
+      #dap-panel .dap-primary { background:#90e2ed; color:#102c38; border-color:#90e2ed; font-weight:650; }
+      #dap-panel .dap-positive { background:#165147; color:#b7f4d7; border-color:#5a9b83; }
+      #dap-panel .dap-save { background:#1e4263; color:#c9e7ff; border-color:#5b88ad; }
+      #dap-panel .dap-remove { background:#36282f; color:#ffc8c7; border-color:#aa676c; }
+      #dap-panel .dap-fold { background:none; border:0; color:inherit; padding:1px 0; font-weight:650; }
+      #dap-panel button.dap-link { background:none; border:0; color:#9be4e6; text-align:left;
+        text-decoration:underline; padding:1px; white-space:normal; overflow-wrap:anywhere; }
+      #dap-panel .dap-region-choices .dap-region-entry { border:1px solid #345461; border-radius:5px; padding:4px 6px; }
+      #dap-panel .dap-region-entry input { appearance:auto; flex:none; min-height:0; margin:0; width:15px;
+        height:15px; accent-color:#65cabb; cursor:pointer; }
+      #dap-panel .dap-region-label { flex:1 1 136px; gap:6px; cursor:pointer; }
+      #dap-panel .dap-region-label small { margin-left:auto; color:#bbced1; font-size:.9em; }
+      #dap-panel table { width:100%; border-collapse:collapse; margin:5px 0; }
+      #dap-panel th,#dap-panel td { border-bottom:1px solid #345461; padding:3px 4px; text-align:left; }
+      #dap-panel :is(th,td):nth-child(3) { text-align:center; }
+      #dap-panel :is(th,td):last-child { text-align:right; }
+      #dap-panel details { margin:5px 0; padding:4px 7px; background:#172f3c; border-radius:5px; }
+      #dap-panel summary { cursor:pointer; }
+      #dap-panel .dap-group-select { max-width:100%; }
+      #dap-panel input[type=number] { width:3em; appearance:textfield; text-align:center; }
+      #dap-panel input[type=number]::-webkit-inner-spin-button { appearance:none; margin:0; }
+      #dap-panel input[type=color] { width:27px; padding:2px 3px; }
+      .dap-selection-outline,.dap-baseline-guide { filter:drop-shadow(0 0 2px #002733); }
+      .dap-area-marker { box-sizing:border-box; border:1px solid #a4f3e3; border-radius:5px; background:#10534c;
+        color:#e9f5f6; text-align:center; font:650 11px/22px system-ui,sans-serif; }
+      .dap-area-unchecked { background:#38444c; border-color:#a0a6aa; color:#eee; }
+      .dap-map-marker { box-sizing:border-box; border-radius:50%; border:2px solid #fff4dc; background:#a24c18;
+        color:#fff; text-align:center; font:700 12px/23px system-ui,sans-serif; }
+      .dap-portal-menu { display:grid; gap:7px; min-width:110px; }
+      .dap-portal-menu button { justify-self:start; padding:4px 8px; cursor:pointer; }
+    `;
+    let dragging = false;
+    let pointMenuOpen = false;
+
+    function setup() {
+      if (initialized) return;
+      initialized = true;
+      const style = element('style', styles);
+      document.head.append(style);
+      panel = element('aside');
+      panel.id = 'dap-panel';
+      panel.hidden = true;
+      panel.setAttribute('aria-label', displayName);
+      panelBody = element('div', null, 'dap-content');
+      resizeHandle = element('button', null, 'dap-resize');
+      resizeHandle.type = 'button';
+      resizeHandle.title = '拖动调整面板高度';
+      resizeHandle.setAttribute('aria-label', '调整面板高度');
+      resizeHandle.onpointerdown = event => startPanelDrag(event, true);
+      resizeHandle.onkeydown = event => {
+        if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+        event.preventDefault();
+        event.stopPropagation();
+        resizePanel(panel.offsetHeight + (event.key === 'ArrowDown' ? 20 : -20));
+        rememberPanelPosition();
+      };
+      panel.append(panelBody, resizeHandle);
+      map().getContainer().append(panel);
+      commPanels = document.querySelectorAll('#chatcontrols, #chat, #chatinput');
+      const fitPanel = () => { if (!panel.hidden && !panelDrag) placePanel(); };
+      const chatResize = new ResizeObserver(fitPanel);
+      const chatVisibility = new MutationObserver(fitPanel);
+      for (const comm of commPanels) {
+        chatResize.observe(comm);
+        chatVisibility.observe(comm, { attributes: true, attributeFilter: ['class', 'style'] });
+      }
+      L.DomEvent.disableClickPropagation(panel);
+      L.DomEvent.disableScrollPropagation(panel);
+      overlay = L.layerGroup().addTo(map());
+      const selectionPane = map().getPane('dap-selection') || map().createPane('dap-selection');
+      selectionPane.style.zIndex = 610;
+      selectionPane.style.pointerEvents = 'none';
+      const regionPane = map().getPane('dap-regions') || map().createPane('dap-regions');
+      regionPane.style.zIndex = 399;
+      const labelPane = map().getPane('dap-region-labels') || map().createPane('dap-region-labels');
+      labelPane.style.zIndex = 550;
+      if (saved && (Array.isArray(saved.history) || Array.isArray(saved.scans))) save();
+      window.addHook('pluginDrawTools', () => styleDrawnFields(layer()));
+      styleDrawnFields(layer());
+      window.IITC.toolbox.addButton({ label: displayName, action: () => {
+        styleDrawnFields(layer());
+        if (panel.hidden && current()) message = sendBaseline(current());
+        panel.hidden = false;
+        render();
+      } });
+
+      const status = mapStatus();
+      mapLoaded = status ? ['done', 'out of date', 'errors', 'idle'].includes(status) : true;
+      map().on('moveend zoomend', () => {
+        const fetched = mapRequest()?.fetchedDataParams;
+        if (fetched) mapLoaded = mapLoaded && fetched.mapZoom === map().getZoom() && fetched.bounds.contains(map().getBounds());
+        scheduleRender();
+      });
+      map().on('resize', fitPanel);
+      map().on('draw:editstop draw:deletestop', () => {
+        if (!baselinePending) return;
+        setTimeout(() => {
+          if (!baselinePending) return;
+          message = sendBaseline(current());
+          render();
+        }, 0);
+      });
+      window.addHook('mapDataRefreshStart', () => { mapLoaded = false; scheduleRender(); });
+      window.addHook('mapDataRefreshEnd', () => { mapLoaded = true; scheduleRender(); });
+      window.addHook('portalSelected', scheduleRender);
+      window.addHook('portalDetailsUpdated', scheduleRender);
+    }
+
+    function scheduleRender() {
+      if (panel.hidden || drawing || dragging || panelDrag || pointMenuOpen) return;
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(render, 125);
+    }
+
+    window.bootPlugins = window.bootPlugins || [];
+    window.bootPlugins.push(setup);
+    if (window.iitcLoaded) setup();
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = wrapper(true);
+    return;
+  }
+  const script = document.createElement('script');
+  script.textContent = '(' + wrapper.toString() + ')(false);';
+  document.documentElement.append(script);
+  script.remove();
+})();

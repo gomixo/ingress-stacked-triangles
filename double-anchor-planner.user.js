@@ -2,7 +2,7 @@
 // @name         嵌套三角
 // @id           double-anchor-planner@local
 // @namespace    local.ingress.double-anchor-planner
-// @version      0.4.13
+// @version      0.5.0
 // @description  Manage anchor groups and plan nested fields in IITC with Draw Tools.
 // @category     Layer
 // @depends      draw-tools@breunigs
@@ -289,12 +289,69 @@
       return { pairs, active: pairs.some(pair => pair.id === saved?.active) ? saved.active : null };
     }
 
+    const syncKey = pair => 'group:' + edgeKey(pair.a, pair.b);
+    const groupEntries = pairs => Object.fromEntries(pairs.map(pair => [syncKey(pair), pair]));
+    const serialized = value => JSON.stringify(value);
+    const hasCoordinates = point => Number.isFinite(point?.lat) && Number.isFinite(point?.lng);
+    const isSyncPortal = point => hasCoordinates(point) && typeof point.id === 'string' &&
+      typeof point.title === 'string';
+    const isSyncDraft = draft => Array.isArray(draft?.regions) && Array.isArray(draft.pins) &&
+      Array.isArray(draft.excluded) && draft.regions.every(region =>
+        Array.isArray(region?.area) && region.area.length >= 3 && region.area.every(hasCoordinates) &&
+        Array.isArray(region.points) && region.points.every(isSyncPortal));
+
+    function mergeSyncGroups(local, remote) {
+      const merged = {};
+      for (const key of new Set([...Object.keys(local), ...Object.keys(remote)])) {
+        if (!key.startsWith('group:')) continue;
+        const versions = new Map();
+        for (const source of [local[key], remote[key]]) {
+          if (!Array.isArray(source)) continue;
+          for (const version of source) {
+            if (typeof version?.id !== 'string' || !Number.isFinite(version.time) ||
+                !version.clock || Array.isArray(version.clock) || typeof version.clock !== 'object' ||
+                !Object.values(version.clock).every(value => Number.isSafeInteger(value) && value > 0)) continue;
+            const pair = version.pair;
+            if (pair !== null && (!isSyncPortal(pair?.a) || !isSyncPortal(pair.b) || typeof pair.id !== 'string' ||
+                syncKey(pair) !== key || !isSyncDraft(pair) || !Array.isArray(pair.history) ||
+                pair.history.length > historyLimit || !pair.history.every(entry => isSyncDraft(entry?.draft)))) continue;
+            versions.set(version.id, version);
+          }
+        }
+        const candidates = [...versions.values()];
+        const count = (clock, actor) => Object.hasOwn(clock, actor) ? clock[actor] : 0;
+        const dominates = (clock, other) =>
+          Object.keys(other).every(actor => count(clock, actor) >= other[actor]) &&
+          Object.keys(clock).some(actor => clock[actor] > count(other, actor));
+        const heads = candidates.filter(version => !candidates.some(other => dominates(other.clock, version.clock)));
+        // A deletion can remove a known draft, but cannot discard an edit it never saw.
+        heads.sort((a, b) => Number(!!b.pair) - Number(!!a.pair) || b.time - a.time || a.id.localeCompare(b.id));
+        if (heads.length) merged[key] = heads;
+      }
+      return merged;
+    }
+
+    function recordSyncGroup(heads, pair, actor, revision, time, resolve = false) {
+      const clock = Object.create(null);
+      for (const head of resolve || !pair ? heads : heads.slice(0, 1)) {
+        for (const [device, count] of Object.entries(head.clock)) {
+          clock[device] = Math.max(clock[device] || 0, count);
+        }
+      }
+      clock[actor] = (clock[actor] || 0) + 1;
+      const updated = Math.max(time, ...heads.map(head => head.time + 1));
+      return [...heads, { id: revision, time: updated, clock, pair: pair ? structuredClone(pair) : null }];
+    }
+
     if (testing) return {
-      conflictingLinks, distance, drawPlan, linkArc, makePlan, migrateState, pointInRegion, styleDrawnFields, tryPortal
+      conflictingLinks, distance, drawPlan, linkArc, makePlan, mergeSyncGroups, migrateState, pointInRegion,
+      recordSyncGroup, styleDrawnFields, syncKey, tryPortal
     };
 
     const storageKey = 'iitc-double-anchor-planner-v1';
     const positionKey = storageKey + '-panel-position';
+    const syncPlugin = 'doubleAnchorPlanner';
+    const syncField = 'anchorGroups';
     const id = () => window.crypto.randomUUID();
     let saved, savedPosition;
     try {
@@ -304,6 +361,11 @@
       savedPosition = JSON.parse(window.localStorage.getItem(positionKey));
     } catch { /* Use the default panel position. */ }
     const state = migrateState(saved);
+    const syncActor = id();
+    let syncGroups = mergeSyncGroups({}, saved?.syncGroups || {});
+    let trackedPairs = serialized(groupEntries(state.pairs));
+    let syncRegistered = false;
+    let syncTimer;
 
     const map = () => window.map;
     const layer = () => window.plugin.drawTools;
@@ -356,15 +418,89 @@
       return points;
     }
 
-    function save(next = snapshot(current())) {
+    function save(next = snapshot(current()), received, resolvedKey) {
       try {
-        window.localStorage.setItem(storageKey, JSON.stringify(state));
+        const pairs = groupEntries(state.pairs);
+        const nextPairs = serialized(pairs);
+        const trackSync = syncRegistered || Boolean(saved?.syncGroups);
+        let groups = received || syncGroups;
+        if (trackSync && !received) {
+          const previous = JSON.parse(trackedPairs);
+          groups = { ...syncGroups };
+          for (const key of new Set([...Object.keys(previous), ...Object.keys(pairs)])) {
+            if (key === resolvedKey || !groups[key] || serialized(previous[key]) !== serialized(pairs[key])) {
+              groups[key] = recordSyncGroup(groups[key] || [], pairs[key], syncActor, id(), Date.now(), key === resolvedKey);
+            }
+          }
+          groups = mergeSyncGroups(groups, {});
+        }
+        window.localStorage.setItem(storageKey, serialized(trackSync ? { ...state, syncGroups: groups } : state));
         savedDraft = next;
+        trackedPairs = nextPairs;
+        syncGroups = groups;
+        if (syncRegistered && !received) {
+          clearTimeout(syncTimer);
+          syncTimer = setTimeout(syncWithDrive, 600);
+        }
         return true;
       } catch {
         message = '浏览器未能保存这次修改，请检查本地存储空间。';
         return false;
       }
+    }
+
+    function syncWithDrive() {
+      const sync = window.plugin.sync;
+      // Sync 0.6.1 does not expose getFileMap; its registered map still contains the last file it read.
+      const registration = sync?.registeredPluginsFields?.get(syncPlugin, syncField);
+      if (!registration?.initialized || !sync.authorizer?.isAuthed?.() ||
+          drawing || dragging || panelDrag || draft || pointMenuOpen) return;
+      const remote = sync.getFileMap?.(syncPlugin, syncField) ?? registration.map;
+      if (!remote || Array.isArray(remote) || typeof remote !== 'object') return;
+      const merged = mergeSyncGroups(syncGroups, remote);
+      if (serialized(merged) !== serialized(syncGroups)) {
+        const previous = state.pairs;
+        const active = state.active;
+        const pairs = groupEntries(previous);
+        for (const [key, [head]] of Object.entries(merged)) {
+          if (head.id === syncGroups[key]?.[0]?.id && Boolean(pairs[key]) === Boolean(head.pair)) continue;
+          if (head.pair) pairs[key] = { ...structuredClone(head.pair), id: pairs[key]?.id || head.pair.id };
+          else delete pairs[key];
+        }
+        state.pairs = Object.values(pairs);
+        if (!current()) state.active = null;
+        if (!save(snapshot(current()), merged)) {
+          state.pairs = previous;
+          state.active = active;
+          render();
+          return;
+        }
+        render();
+      }
+      const dirty = Object.keys(merged).filter(key => serialized(merged[key]) !== serialized(remote[key]));
+      if (!dirty.length) return;
+      window.plugin[syncPlugin][syncField] = merged;
+      try {
+        sync.updateMap(syncPlugin, syncField, dirty);
+      } catch (error) {
+        console.warn(displayName + ' · Sync', error);
+      }
+    }
+
+    function registerPlanningSync() {
+      const sync = window.plugin.sync;
+      if (syncRegistered || !sync?.registerMapForSync) return;
+      syncRegistered = true;
+      if (!save()) { syncRegistered = false; render(); return; }
+      window.plugin[syncPlugin] = { [syncField]: syncGroups };
+      sync.registerMapForSync(syncPlugin, syncField, undefined, syncWithDrive);
+    }
+
+    function resolvePlanningConflict(pair, version) {
+      const before = structuredClone(pair);
+      Object.assign(pair, structuredClone(version.pair), { id: pair.id });
+      if (!save(snapshot(pair), undefined, syncKey(pair))) Object.assign(pair, before);
+      render();
     }
 
     function change(note = '', reason = '调整前草案') {
@@ -406,8 +542,10 @@
     }
 
     function deletePair(pair) {
+      const synced = syncRegistered || Boolean(saved?.syncGroups);
       if (!window.confirm('删除「' + pair.a.title + ' / ' + pair.b.title + '」？\n' +
-        '本组草案及 ' + pair.history.length + ' 条历史将被删除。已上图的三角形可在 Draw Tools 里管理。')) return;
+        '本组草案及 ' + pair.history.length + ' 条历史将被删除。' +
+        (synced ? '删除会同步到其他设备。' : '') + '已上图的三角形可在 Draw Tools 里管理。')) return;
       const previous = state.pairs;
       state.pairs = previous.filter(group => group.id !== pair.id);
       state.active = null;
@@ -1055,6 +1193,17 @@
               button('恢复为草案', () => restore(pair, entry))));
           }
         }
+        const versions = syncGroups[syncKey(pair)];
+        const conflicts = versions?.slice(1).filter(version => version.pair &&
+          serialized(version.pair) !== serialized(versions[0].pair));
+        if (conflicts?.length) {
+          const conflictList = details(groups, '同步冲突（' + conflicts.length + '）');
+          for (const version of conflicts) {
+            conflictList.append(row(element('span', new Date(version.time).toLocaleString() +
+              ' · ' + makePlan(version.pair).chain.length + ' 层'),
+              button('采用这份草案', () => resolvePlanningConflict(pair, version))));
+          }
+        }
         renderPlan(pair, plan);
       }
       placePanel();
@@ -1442,6 +1591,8 @@
         scheduleRender();
       });
       window.addHook('portalDetailsUpdated', scheduleRender);
+      if (window.plugin.sync) registerPlanningSync();
+      else window.addHook('pluginSyncReady', registerPlanningSync);
     }
 
     function scheduleRender() {

@@ -2,7 +2,7 @@
 // @name         嵌套三角
 // @id           double-anchor-planner@local
 // @namespace    local.ingress.double-anchor-planner
-// @version      0.5.1
+// @version      0.5.2
 // @description  Manage anchor groups and plan nested fields in IITC with Draw Tools.
 // @category     Layer
 // @depends      draw-tools@breunigs
@@ -17,7 +17,7 @@
     'use strict';
 
     const displayName = '嵌套三角';
-    const version = '0.5.1'; // Keep in sync with the userscript metadata.
+    const version = '0.5.2'; // Keep in sync with the userscript metadata.
     const historyLimit = 3;
     const vertexMinZoom = 15;
     const regionLabelHideThroughZoom = 13;
@@ -375,7 +375,9 @@
     const current = () => state.pairs.find(pair => pair.id === state.active);
     const snapshot = pair => pair && { id: pair.id, data: JSON.stringify(planningDraft(pair)) };
     let savedDraft = snapshot(current());
-    let panel, panelBody, resizeHandle, overlay, drawing, draft;
+    let panel, panelBody, expandHandle, resizeHandle, overlay, drawing, draft;
+    let minimized = false;
+    let expandedScrollTop = 0;
     let vertexMarkers;
     let conflictLayer, conflictFrame;
     let plannedArcs = [];
@@ -1084,7 +1086,7 @@
       const scrollTop = panelBody.scrollTop;
       panelBody.replaceChildren();
       panel.classList.toggle('dap-drawing', !!drawing);
-      resizeHandle.hidden = !!drawing;
+      resizeHandle.hidden = !!drawing || minimized;
       const pair = current();
       if (!pair?.excluded.length) skippedListOpen = false;
       if (drawing) {
@@ -1104,6 +1106,9 @@
       grip.append(handle, title);
       grip.title = '拖动面板';
       grip.onpointerdown = startPanelDrag;
+      const minimize = button('−', () => setMinimized(true), false, 'dap-minimize');
+      minimize.title = '最小化面板';
+      minimize.setAttribute('aria-label', minimize.title);
       const close = button('×', () => {
         panel.hidden = true;
         overlay.clearLayers();
@@ -1112,7 +1117,7 @@
         setPlanNames(null, null);
       }, false, 'dap-close');
       close.setAttribute('aria-label', '关闭');
-      header.append(row(grip, close));
+      header.append(row(grip, minimize, close));
       if (plan?.chain.length) header.append(renderExport(pair, plan));
       panelBody.append(header);
       if (message) {
@@ -1343,6 +1348,19 @@
       return skipped;
     }
 
+    function setMinimized(value) {
+      if (value) expandedScrollTop = panelBody.scrollTop;
+      minimized = value;
+      panel.classList.toggle('dap-minimized', minimized);
+      panelBody.hidden = minimized;
+      expandHandle.hidden = !minimized;
+      resizeHandle.hidden = minimized || !!drawing;
+      placePanel();
+      if (!minimized) panelBody.scrollTop = expandedScrollTop;
+      const focus = minimized ? expandHandle : panel.querySelector('.dap-minimize');
+      focus?.focus({ preventScroll: true });
+    }
+
     function placePanel(x = panelPosition.x, y = panelPosition.y) {
       const container = map().getContainer();
       const clamp = (value, limit) => Math.max(0, Math.min(value, limit));
@@ -1356,9 +1374,10 @@
         const top = rect.top - mapRect.top;
         if (top >= 64) bottom = Math.min(bottom, top);
       }
-      const customHeight = drawing ? undefined : preferredHeight;
+      const customHeight = drawing || minimized ? undefined : preferredHeight;
       const height = customHeight ?? Math.min(500, Math.round(container.clientHeight * 0.65));
-      const visibleHeight = Math.min(panelBody.scrollHeight + resizeHandle.offsetHeight + 2, height, 220);
+      const contentHeight = minimized ? expandHandle.offsetHeight : panelBody.scrollHeight + resizeHandle.offsetHeight;
+      const visibleHeight = Math.min(contentHeight + 2, height, 220);
       panelPosition = {
         x: left,
         y: clamp(y, bottom - visibleHeight - 8)
@@ -1422,6 +1441,7 @@
         box-shadow:0 6px 24px #0008; font:13px/1.45 system-ui,sans-serif; }
       #dap-panel[hidden], #dap-panel [hidden] { display:none; }
       #dap-panel.dap-drawing { width:auto; max-width:calc(100% - 12px); padding:4px 9px; }
+      #dap-panel.dap-minimized { width:max-content; max-width:calc(100% - 12px); }
       #dap-panel h2 { margin:0; font-size:17px; color:#ffda68; }
       #dap-panel .dap-version { margin-inline-start:4px; color:#bbced1; font-size:11px; font-weight:500; }
       #dap-panel h3 { margin:0; font-size:14px; color:#9be4e6; }
@@ -1443,7 +1463,7 @@
       #dap-panel .dap-toolbar > .dap-row { margin:0; padding:6px 10px; border-bottom:1px solid #345461; }
       #dap-panel .dap-grip { display:flex; align-items:center; flex:1; gap:6px; min-height:29px;
         cursor:move; touch-action:none; user-select:none; color:#bbced1; }
-      #dap-panel .dap-close { min-width:28px; font-size:17px; line-height:1; }
+      #dap-panel :is(.dap-close,.dap-minimize) { min-width:28px; font-size:17px; line-height:1; }
       #dap-panel .dap-toolbar .dap-export { background:#10222d; }
       #dap-panel label { display:inline-flex; flex-wrap:wrap; align-items:center; gap:4px; }
       #dap-panel button,#dap-panel select,#dap-panel input { font:inherit; box-sizing:border-box;
@@ -1454,6 +1474,9 @@
       #dap-panel button:disabled { cursor:default; opacity:.55; }
       #dap-panel :is(button,select,input):focus-visible { outline:2px solid #fff3a8; outline-offset:1px; }
       #dap-panel .dap-content { flex:1 1 auto; min-height:0; overflow:auto; }
+      #dap-panel button.dap-expand { min-height:36px; padding:4px 12px; border:0; border-radius:0;
+        color:#ffda68; font-weight:650; }
+      #dap-panel .dap-expand:focus-visible { outline-offset:-2px; }
       #dap-panel .dap-resize { flex:none; min-height:12px; padding:0; border:0; border-top:1px solid #345461;
         border-radius:0; background:#172f3c; cursor:ns-resize; touch-action:none; }
       #dap-panel .dap-resize::before { content:''; display:block; width:30px; height:2px; margin:auto; background:#83b7bc; }
@@ -1511,6 +1534,10 @@
       panel.hidden = true;
       panel.setAttribute('aria-label', displayName);
       panelBody = element('div', null, 'dap-content');
+      expandHandle = button(displayName, () => setMinimized(false), false, 'dap-expand');
+      expandHandle.hidden = true;
+      expandHandle.title = '展开面板';
+      expandHandle.setAttribute('aria-label', displayName + ' · 展开面板');
       resizeHandle = element('button', null, 'dap-resize');
       resizeHandle.type = 'button';
       resizeHandle.title = '拖动调整面板高度';
@@ -1523,7 +1550,7 @@
         resizePanel(panel.offsetHeight + (event.key === 'ArrowDown' ? 20 : -20));
         rememberPanelPosition();
       };
-      panel.append(panelBody, resizeHandle);
+      panel.append(panelBody, resizeHandle, expandHandle);
       map().getContainer().append(panel);
       nameLayer = element('div', null, 'dap-vertex-names');
       nameLayer.hidden = true;
@@ -1563,7 +1590,8 @@
       styleDrawnFields(layer());
       window.IITC.toolbox.addButton({ label: displayName, action: () => {
         panel.hidden = false;
-        render();
+        if (minimized) setMinimized(false);
+        else render();
       } });
 
       const status = mapStatus();
@@ -1585,7 +1613,7 @@
       window.addHook('mapDataRefreshStart', () => { mapLoaded = false; scheduleRender(); });
       window.addHook('mapDataRefreshEnd', () => { mapLoaded = true; scheduleConflictPreview(); scheduleRender(); });
       window.addHook('portalSelected', ({ event } = {}) => {
-        if (event === 'click' && !panel.hidden && draft?.role) {
+        if (event === 'click' && !panel.hidden && !minimized && draft?.role) {
           replaceAnchor();
           return;
         }

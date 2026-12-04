@@ -2,7 +2,7 @@
 // @name         嵌套三角
 // @id           double-anchor-planner@local
 // @namespace    local.ingress.double-anchor-planner
-// @version      0.5.0
+// @version      0.5.1
 // @description  Manage anchor groups and plan nested fields in IITC with Draw Tools.
 // @category     Layer
 // @depends      draw-tools@breunigs
@@ -17,6 +17,7 @@
     'use strict';
 
     const displayName = '嵌套三角';
+    const version = '0.5.1'; // Keep in sync with the userscript metadata.
     const historyLimit = 3;
     const vertexMinZoom = 15;
     const regionLabelHideThroughZoom = 13;
@@ -1096,6 +1097,7 @@
 
       const header = element('header', null, 'dap-toolbar');
       const title = element('h2', displayName);
+      title.append(' ', element('small', 'v' + version, 'dap-version'));
       const grip = element('div', null, 'dap-grip');
       const handle = element('span', '⠿');
       handle.setAttribute('aria-hidden', 'true');
@@ -1421,6 +1423,7 @@
       #dap-panel[hidden], #dap-panel [hidden] { display:none; }
       #dap-panel.dap-drawing { width:auto; max-width:calc(100% - 12px); padding:4px 9px; }
       #dap-panel h2 { margin:0; font-size:17px; color:#ffda68; }
+      #dap-panel .dap-version { margin-inline-start:4px; color:#bbced1; font-size:11px; font-weight:500; }
       #dap-panel h3 { margin:0; font-size:14px; color:#9be4e6; }
       #dap-panel section { padding:9px 11px; border-bottom:1px solid #345461; }
       #dap-panel section:last-child { border-bottom:0; }

@@ -2,7 +2,7 @@
 // @name         嵌套三角
 // @id           double-anchor-planner@local
 // @namespace    local.ingress.double-anchor-planner
-// @version      0.5.2
+// @version      0.6.0
 // @description  Manage anchor groups and plan nested fields in IITC with Draw Tools.
 // @category     Layer
 // @depends      draw-tools@breunigs
@@ -17,7 +17,7 @@
     'use strict';
 
     const displayName = '嵌套三角';
-    const version = '0.5.2'; // Keep in sync with the userscript metadata.
+    const version = '0.6.0'; // Keep in sync with the userscript metadata.
     const historyLimit = 3;
     const vertexMinZoom = 15;
     const regionLabelHideThroughZoom = 13;
@@ -166,6 +166,60 @@
         fields.push({ id: 'side-b-' + outer.id, points: [pair.b, inner, outer], side: true });
       }
       return fields;
+    }
+
+    const muFieldKey = points => JSON.stringify(points.map(point => point.id).sort());
+
+    function updateMuEstimate(previous, plannedFields) {
+      const fields = new Map();
+      for (const field of plannedFields) {
+        const key = muFieldKey(field.points);
+        if (!fields.has(key)) fields.set(key, field);
+      }
+      const signature = JSON.stringify([...fields].sort(([a], [b]) => a.localeCompare(b)).map(([key, field]) =>
+        [key, field.points.slice().sort((a, b) => a.id.localeCompare(b.id)).map(({ lat, lng }) => [lat, lng])]));
+      if (signature === previous?.signature) {
+        previous.fields = fields;
+        return previous;
+      }
+      // ponytail: keep results for the current geometry only. Cache per Field if reusing them across drafts matters.
+      previous?.controller?.abort();
+      return { fields, signature, results: new Map(), controller: null, finished: false, notice: '' };
+    }
+
+    async function requestMuFields(estimate, controller) {
+      const pending = [...estimate.fields].filter(([key]) => !estimate.results.has(key));
+      const batchSize = 50;
+      for (let offset = 0; offset < pending.length; offset += batchSize) {
+        const batch = pending.slice(offset, offset + batchSize);
+        const timeout = setTimeout(() => controller.abort(), 25000);
+        try {
+          const fields = batch.map(([, { points }], index) => ({
+            id: String(index),
+            coordinates: points.map(({ lat, lng }) => lat.toFixed(6) + ',' + lng.toFixed(6))
+          }));
+          const response = await fetch('https://duckmubot-production.dickhard.workers.dev/compat/getMUbulk', {
+            method: 'POST', credentials: 'omit', signal: controller.signal,
+            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fields })
+          });
+          if (response.status === 429) return 'DuckMU 请求过多，请稍后重试。';
+          if (!response.ok) return 'DuckMU 暂不可用，请重试。';
+          const data = await response.json();
+          if (controller.signal.aborted) return 'DuckMU 估算超时，请重试。';
+          if (!Array.isArray(data?.results)) return 'DuckMU 返回了无法读取的估算结果。';
+          batch.forEach(([key], index) => {
+            const item = data.results[index];
+            if (item?.id === String(index) && item.ok === true && Number.isSafeInteger(item.mu) && item.mu >= 0) {
+              estimate.results.set(key, item.mu);
+            }
+          });
+        } catch {
+          return controller.signal.aborted ? 'DuckMU 估算超时，请重试。' : '无法读取 DuckMU 的估算结果，请重试。';
+        } finally {
+          clearTimeout(timeout);
+        }
+      }
+      return '';
     }
 
     function makePlan(pair) {
@@ -346,7 +400,7 @@
 
     if (testing) return {
       conflictingLinks, distance, drawPlan, linkArc, makePlan, mergeSyncGroups, migrateState, pointInRegion,
-      recordSyncGroup, styleDrawnFields, syncKey, tryPortal
+      recordSyncGroup, requestMuFields, styleDrawnFields, syncKey, tryPortal, updateMuEstimate
     };
 
     const storageKey = 'iitc-double-anchor-planner-v1';
@@ -387,6 +441,7 @@
     let nameFrame = 0;
     let mapMoving = false;
     let message = '';
+    let muEstimate;
     let skippedListOpen = false;
     const collapsed = new Set();
     let commPanels;
@@ -1024,6 +1079,7 @@
 
     const meters = value => value < 1000 ? Math.round(value) + ' 米' : (value / 1000).toFixed(2) + ' 公里';
     const pairName = pair => pair.a.title + ' / ' + pair.b.title;
+    const formatMu = new Intl.NumberFormat('zh-CN');
 
     function jump(point) {
       focusedName = point.id;
@@ -1083,6 +1139,8 @@
       if (!panel || panel.hidden || dragging || panelDrag) return;
       clearTimeout(refreshTimer);
       const expanded = panel.querySelector('details[open]')?.dataset.section === 'history';
+      const sideMuOpen = panel.querySelector('#dap-mu-side')?.open;
+      const muFocused = document.activeElement?.id === 'dap-estimate-mu';
       const scrollTop = panelBody.scrollTop;
       panelBody.replaceChildren();
       panel.classList.toggle('dap-drawing', !!drawing);
@@ -1096,6 +1154,7 @@
         return;
       }
       const plan = pair && !draft ? makePlan(pair) : null;
+      if (plan || !pair) muEstimate = updateMuEstimate(muEstimate, plan?.fields || []);
 
       const header = element('header', null, 'dap-toolbar');
       const title = element('h2', displayName);
@@ -1211,13 +1270,73 @@
               button('采用这份草案', () => resolvePlanningConflict(pair, version))));
           }
         }
-        renderPlan(pair, plan);
+        renderPlan(pair, plan, sideMuOpen);
       }
       placePanel();
       panelBody.scrollTop = scrollTop;
+      if (muFocused) panel.querySelector('#dap-estimate-mu')?.focus({ preventScroll: true });
     }
 
-    function renderPlan(pair, plan) {
+    async function startMuEstimate(estimate) {
+      if (estimate !== muEstimate || estimate.controller) return;
+      if (estimate.results.size === estimate.fields.size) estimate.results.clear();
+      const controller = new AbortController();
+      estimate.controller = controller;
+      estimate.finished = false;
+      estimate.notice = '';
+      render();
+      const notice = await requestMuFields(estimate, controller);
+      if (estimate !== muEstimate) return;
+      estimate.controller = null;
+      estimate.finished = true;
+      estimate.notice = notice;
+      render();
+    }
+
+    function renderMuSummary(outcome, estimate) {
+      const { fields, results, controller, finished, notice } = estimate;
+      const complete = results.size === fields.size;
+      const caption = controller ? '估算中…' : complete ? '重新估算' :
+        finished ? (results.size ? '重试失败项' : '重试估算') : '估算 MU';
+      const request = button(caption, () => startMuEstimate(estimate), false, 'dap-primary');
+      request.id = 'dap-estimate-mu';
+      request.setAttribute('aria-disabled', String(!!controller));
+      const status = element('div', null, 'dap-mu-status');
+      status.setAttribute('role', 'status');
+      const summary = row(status, actions(request));
+      summary.classList.add('dap-mu-summary');
+      outcome.append(summary);
+
+      if (!results.size && !complete) {
+        status.textContent = controller ? '正在向 DuckMU 请求估算。' :
+          finished ? (notice || '本次估算未取得结果，请重试。') : '点击估算会将 Field 顶点坐标提交给 DuckMU。';
+        return;
+      }
+      let main = 0;
+      let side = 0;
+      let mainCount = 0;
+      let sideCount = 0;
+      for (const [key, mu] of results) {
+        if (fields.get(key).side) { side += mu; sideCount++; }
+        else { main += mu; mainCount++; }
+      }
+      const total = element('strong', formatMu.format(main + side) + ' MU', 'dap-mu-total');
+      status.append(row(element('span', complete ? '全部成场时估算' : '已估算小计'), total),
+        element('div', '主层 ' + (mainCount ? formatMu.format(main) : '—') +
+          ' · 侧三角 ' + (sideCount || complete ? formatMu.format(side) : '—'), 'dap-mu-breakdown'));
+      if (!complete) {
+        status.append(element('div', '已估算 ' + results.size + ' / ' + fields.size + ' 个 Field' +
+          (finished ? '，' + (fields.size - results.size) + ' 个待重试。' : '。'), 'dap-mu-breakdown'));
+        if (notice) status.append(element('div', notice, 'dap-mu-pending'));
+      }
+    }
+
+    function fieldMuText(points) {
+      const mu = muEstimate.results.get(muFieldKey(points));
+      return mu != null ? formatMu.format(mu) + ' MU' : muEstimate.finished ? '待重试' : '—';
+    }
+
+    function renderPlan(pair, plan, sideMuOpen) {
       const hasRegions = pair.regions.length > 0;
       const regions = element('section');
       const sideLabel = element('label', '顶点侧 ');
@@ -1300,14 +1419,26 @@
 
       outcome.append(element('p', '当前规划 · ' + plan.chain.length + ' 层 · ' + (plan.fields.length - plan.chain.length) + ' 个侧三角 · ' +
         plan.edges.length + ' 条 Link'));
-      table(outcome, ['顺序', 'Portal', '总需钥匙', '操作'], [
+      renderMuSummary(outcome, muEstimate);
+      table(outcome, ['顺序', 'Portal · 主层 MU', '总需钥匙', '操作'], [
         ['A', button(pair.a.title, () => jump(pair.a), false, 'dap-link'), plan.keys.get(pair.a.id), ''],
         ['B', button(pair.b.title, () => jump(pair.b), false, 'dap-link'), plan.keys.get(pair.b.id), ''],
         ...plan.chain.map((node, index) => [
-          String(index + 1), button(node.point.title, () => jump(node.point), false, 'dap-link'),
+          String(index + 1), row(button(node.point.title, () => jump(node.point), false, 'dap-link'),
+            element('span', fieldMuText([pair.a, pair.b, node.point]), 'dap-mu-value')),
           plan.keys.get(node.point.id), button('跳过', () => exclude(pair, node.point))
         ])
       ]);
+      const sideFields = [...muEstimate.fields.values()].filter(field => field.side);
+      if (sideFields.length) {
+        const labels = new Map([[pair.a.id, 'A'], [pair.b.id, 'B'],
+          ...plan.chain.map(({ point }, index) => [point.id, String(index + 1)])]);
+        const side = details(outcome, '侧三角明细（' + sideFields.length + ' 个）');
+        side.id = 'dap-mu-side';
+        side.open = !!sideMuOpen;
+        table(side, ['顶点', '估算 MU'], sideFields.map(({ points }) =>
+          [points.map(point => labels.get(point.id)).join(' · '), fieldMuText(points)]));
+      }
     }
 
     function renderSkippedPortals(pair, toolbar) {
@@ -1451,6 +1582,18 @@
         border-radius:6px; background:#183242; }
       #dap-panel .dap-workspace h3 { color:#bbf5ef; font-size:15px; }
       #dap-panel .dap-workspace thead { background:#122735; }
+      #dap-panel .dap-mu-summary { padding:6px 8px; background:#122735; border:1px solid #4d7382; border-radius:5px; }
+      #dap-panel .dap-mu-status { flex:1 1 190px; }
+      #dap-panel .dap-mu-total { color:#bbf5ef; font-size:19px; }
+      #dap-panel .dap-mu-breakdown { color:#bbced1; }
+      #dap-panel .dap-mu-pending { color:#ffdfaf; }
+      #dap-panel .dap-mu-value { color:#bbf5ef; white-space:nowrap; }
+      #dap-panel :is(.dap-mu-total,.dap-mu-value,.dap-mu-breakdown) { font-variant-numeric:tabular-nums; }
+      #dap-panel #dap-estimate-mu[aria-disabled=true] { cursor:default; }
+      @media (pointer:coarse) {
+        #dap-panel #dap-estimate-mu, #dap-panel #dap-mu-side summary { min-height:44px; }
+        #dap-panel #dap-mu-side summary { align-content:center; }
+      }
       #dap-panel p { margin:5px 0; }
       #dap-panel .dap-status { color:#ffdfaf; margin:0; padding:5px 11px; border-bottom:1px solid #345461; }
       #dap-panel .dap-summary { flex:1 1 96px; min-width:0; color:#bbced1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }

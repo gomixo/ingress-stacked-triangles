@@ -52,6 +52,8 @@ https://raw.githubusercontent.com/gomixo/ingress-stacked-triangles/main/double-a
 
 ![地图上的编号顶点与规划区中的顺序和钥匙清单](docs/images/numbered-portals.png)
 
+在「规划区」点击「估算 MU」，插件才会向 [DuckMU 在线服务](https://duckmubot-production.dickhard.workers.dev/#api) 提交当前方案的 Field 顶点坐标。每个顶点 Portal 旁显示对应主层的 MU，「侧三角明细」可以展开查看。总量以当前方案的 Field 全部成场为前提。若只收到部分结果，面板会显示已估算小计，并可重试失败项。
+
 ### 4. 自动保存和导出
 
 - 草案随修改自动保存到当前浏览器。每次修改规划时，会将有选区的上一版草案加入当前锚点组的「规划历史」，每组最多保留最近 3 个版本。
